@@ -63,13 +63,10 @@ enum SingBoxConfigurationGenerator {
             let url = URL(fileURLWithPath: choice.executablePath).standardizedFileURL
             return [url.path, url.resolvingSymlinksInPath().path]
         }
-        let enabledDomains = configuration.domainRules.filter(\.enabled)
         let policy = try JSONSerialization.data(withJSONObject: ["rules": live.liveRules,
                                                                  "prompts": prompts,
                                                                  "socket_path": socketPath,
                                                                  "ask_unknown_processes": true,
-                                                                 "prompt_bypass_domains": enabledDomains.filter { !$0.normalizedPattern.hasPrefix("*.") }.map(\.normalizedPattern),
-                                                                 "prompt_bypass_domain_suffixes": enabledDomains.filter { $0.normalizedPattern.hasPrefix("*.") }.map { String($0.normalizedPattern.dropFirst()) },
                                                                  "known_process_paths": Array(Set(knownCommandPaths)).sorted(),
                                                                  "known_process_path_regex": Array(Set(knownAppPatterns)).sorted()],
                                                 options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
@@ -319,14 +316,12 @@ enum SingBoxConfigurationGenerator {
                 route(["action": "reject"])
             ]
         case .localNetwork:
-            var rules = localNetworks.map { network in
-                route(["ip_cidr": [network.cidr], "action": "route", "outbound": network.outboundTag])
-            }
-            rules.append(route(["ip_cidr": ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12",
-                                               "192.168.0.0/16", "169.254.0.0/16", "224.0.0.251/32"],
-                                "action": "route", "outbound": localDirectTag]))
-            rules.append(route(["action": "reject"]))
-            return rules
+            return [
+                route(["ip_cidr": ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12",
+                                   "192.168.0.0/16", "169.254.0.0/16", "224.0.0.251/32"],
+                       "action": "route", "outbound": localDirectTag]),
+                route(["action": "reject"])
+            ]
         }
     }
 
@@ -401,13 +396,6 @@ enum SingBoxConfigurationGenerator {
             apps.flatMap(processPathPatterns).sorted()
         }
         if !additionalLocalApps.isEmpty {
-            for network in localNetworks {
-                rules.append([
-                    "process_path_regex": patterns(additionalLocalApps),
-                    "ip_cidr": [network.cidr],
-                    "action": "route", "outbound": network.outboundTag
-                ])
-            }
             rules.append([
                 "process_path_regex": patterns(additionalLocalApps),
                 "ip_cidr": ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "224.0.0.251/32"],
@@ -419,13 +407,6 @@ enum SingBoxConfigurationGenerator {
             rules.append(["process_path_regex": patterns(localOnlyApps), "action": "reject"])
         }
         if !localNetworkApps.isEmpty {
-            for network in localNetworks {
-                rules.append([
-                    "process_path_regex": patterns(localNetworkApps),
-                    "ip_cidr": [network.cidr],
-                    "action": "route", "outbound": network.outboundTag
-                ])
-            }
             rules.append([
                 "process_path_regex": patterns(localNetworkApps),
                 "ip_cidr": ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "224.0.0.251/32", "::1/128", "fc00::/7", "fe80::/10", "ff02::fb/128"],
@@ -456,7 +437,7 @@ enum SingBoxConfigurationGenerator {
             let process: [String: Any] = ["process_path": paths]
             var route = choice.route
             var localNetworkOnly = false
-            var allowPrivateIPv4 = route != .localOnly
+            var allowPrivateIPv4 = choice.allowLocalNetwork
             if let groupID = choice.groupID,
                let group = configuration.groups.first(where: { $0.id == groupID }),
                !group.usesIndividualRoutes {
@@ -465,7 +446,7 @@ enum SingBoxConfigurationGenerator {
                     switch profile.kind {
                     case .outbound:
                         route = .outbound(profile.outboundTag)
-                        allowPrivateIPv4 = true
+                        allowPrivateIPv4 = choice.allowLocalNetwork
                     case .block:
                         route = .block
                         allowPrivateIPv4 = false
@@ -478,16 +459,14 @@ enum SingBoxConfigurationGenerator {
                     }
                 } else {
                     route = defaultRoute(for: configuration)
-                    allowPrivateIPv4 = route != .localOnly
+                    allowPrivateIPv4 = choice.allowLocalNetwork
                 }
             }
             if allowPrivateIPv4 {
-                for network in localNetworks {
-                    rules.append(process.merging(["ip_cidr": [network.cidr], "action": "route",
-                                                  "outbound": network.outboundTag]) { _, new in new })
-                }
                 rules.append(process.merging(["ip_cidr": privateIPv4, "action": "route",
                                               "outbound": localDirectTag]) { _, new in new })
+            } else if route != .localOnly {
+                rules.append(process.merging(["ip_cidr": privateIPv4, "action": "reject"]) { _, new in new })
             }
             if localNetworkOnly {
                 rules.append(process.merging(["action": "reject"]) { _, new in new })
@@ -583,13 +562,11 @@ enum SingBoxConfigurationGenerator {
             let path = URL(fileURLWithPath: choice.executablePath).standardizedFileURL.path
             let condition: [String: Any] = ["process_path": [path],
                                             "ancestor_process_path_regex": app.map(processPathPatterns(for:)) ?? saved.map(processPathPatterns(for:)) ?? []]
-            if app?.allowLocalNetwork == true || saved != nil {
-                for network in localNetworks {
-                    rules.append(condition.merging(["ip_cidr": [network.cidr], "action": "route",
-                                                    "outbound": network.outboundTag]) { _, new in new })
-                }
+            if choice.allowLocalNetwork ?? (app?.allowLocalNetwork == true || saved?.allowLocalNetwork == true) {
                 rules.append(condition.merging(["ip_cidr": privateIPv4, "action": "route",
                                                 "outbound": localDirectTag]) { _, new in new })
+            } else if choice.route != .localOnly {
+                rules.append(condition.merging(["ip_cidr": privateIPv4, "action": "reject"]) { _, new in new })
             }
             switch choice.route {
             case .outbound(let tag):

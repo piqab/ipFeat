@@ -50,7 +50,7 @@ final class DomainRouteRuleTests: XCTestCase {
             && $0["outbound"] as? String == "proxy" })
         XCTAssertLessThan(blockIndex, domainIndex)
         XCTAssertLessThan(domainIndex, appIndex)
-        XCTAssertEqual(policy["prompt_bypass_domain_suffixes"] as? [String], [".com", ".blabla.eu"])
+        XCTAssertNil(policy["prompt_bypass_domain_suffixes"])
         let base = try XCTUnwrap(JSONSerialization.jsonObject(with: live.base) as? [String: Any])
         let baseRules = (base["route"] as? [String: Any])?["rules"] as? [[String: Any]] ?? []
         XCTAssertFalse(baseRules.contains { $0["domain_suffix"] != nil })

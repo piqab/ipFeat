@@ -8,8 +8,8 @@ struct RoutePromptOption: Identifiable {
 }
 
 enum RoutePromptDecision {
-    case selected(DefaultRoute)
-    case once(DefaultRoute)
+    case selected(DefaultRoute, allowLocalNetwork: Bool)
+    case once(DefaultRoute, allowLocalNetwork: Bool)
     case ordinaryPolicy
     case blocked
 }
@@ -38,8 +38,8 @@ final class RoutePromptPanel: NSObject, NSWindowDelegate {
             title: title, detail: detail, processPath: processPath,
             parentPath: parentPath, applicationName: applicationName,
             isUnknown: isUnknown, options: options,
-            onSelected: { [weak self] route in self?.finish(.selected(route)) },
-            onOnce: { [weak self] route in self?.finish(.once(route)) },
+            onSelected: { [weak self] route, local in self?.finish(.selected(route, allowLocalNetwork: local)) },
+            onOnce: { [weak self] route, local in self?.finish(.once(route, allowLocalNetwork: local)) },
             onOrdinary: { [weak self] in self?.finish(.ordinaryPolicy) }
         ).environment(\.locale, AppLanguage.locale))
         panel.center()
@@ -75,11 +75,12 @@ private struct RoutePromptPanelView: View {
     let applicationName: String?
     let isUnknown: Bool
     let options: [RoutePromptOption]
-    let onSelected: (DefaultRoute) -> Void
-    let onOnce: (DefaultRoute) -> Void
+    let onSelected: (DefaultRoute, Bool) -> Void
+    let onOnce: (DefaultRoute, Bool) -> Void
     let onOrdinary: () -> Void
 
     @State private var selectedIndex = 0
+    @State private var allowLocalNetwork = false
     @State private var answer = AppLanguage.localized("Click ? to ask the selected AI model what this process may be. Only the paths shown here are sent. AI never chooses the route.")
     @State private var isAsking = false
     @State private var aiTask: Task<Void, Never>?
@@ -115,6 +116,7 @@ private struct RoutePromptPanelView: View {
                 .disabled(isAsking)
                 if isAsking { ProgressView().controlSize(.small) }
             }
+            Toggle("Allow local networks directly", isOn: $allowLocalNetwork)
             ScrollView {
                 Text(answer)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -126,14 +128,17 @@ private struct RoutePromptPanelView: View {
             .clipShape(RoundedRectangle(cornerRadius: 6))
             HStack {
                 Spacer()
-                Button(AppLanguage.localized(isUnknown ? "Use default once" : "Use application route")) { onOrdinary() }
+                if !isUnknown {
+                    Button("Use application route") { onOrdinary() }
+                        .help("Uses the application's existing local network permission")
+                }
                 Button("Use once") {
                     guard options.indices.contains(selectedIndex) else { return }
-                    onOnce(options[selectedIndex].route)
+                    onOnce(options[selectedIndex].route, allowLocalNetwork)
                 }
                 Button("Save route") {
                     guard options.indices.contains(selectedIndex) else { return }
-                    onSelected(options[selectedIndex].route)
+                    onSelected(options[selectedIndex].route, allowLocalNetwork)
                 }
                 .keyboardShortcut(.defaultAction)
             }

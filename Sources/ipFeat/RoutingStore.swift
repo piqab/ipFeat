@@ -636,7 +636,8 @@ final class RoutingStore: ObservableObject {
         persistAndRegenerate()
     }
 
-    func saveChildCommandChoice(applicationID: UUID, executablePath: String, route: DefaultRoute) {
+    func saveChildCommandChoice(applicationID: UUID, executablePath: String, route: DefaultRoute,
+                                allowLocalNetwork: Bool? = nil) {
         guard configuration.applications.contains(where: { $0.id == applicationID && $0.askChildCommands }) ||
             configuration.savedProcessRoutes.contains(where: { $0.id == applicationID && $0.askChildCommands }) else { return }
         let path = URL(fileURLWithPath: executablePath).standardizedFileURL.path
@@ -645,9 +646,11 @@ final class RoutingStore: ObservableObject {
             $0.applicationID == applicationID && $0.executablePath == path
         }) {
             configuration.childCommandChoices[index].route = route
+            if let allowLocalNetwork { configuration.childCommandChoices[index].allowLocalNetwork = allowLocalNetwork }
         } else {
             configuration.childCommandChoices.append(ChildCommandChoice(applicationID: applicationID,
-                                                                        executablePath: path, route: route))
+                                                                        executablePath: path, route: route,
+                                                                        allowLocalNetwork: allowLocalNetwork))
         }
         persistAndRegenerate()
     }
@@ -657,16 +660,18 @@ final class RoutingStore: ObservableObject {
         persistAndRegenerate()
     }
 
-    func saveProcessRoute(executablePath: String, route: DefaultRoute) {
+    func saveProcessRoute(executablePath: String, route: DefaultRoute, allowLocalNetwork: Bool? = nil) {
         let path = URL(fileURLWithPath: executablePath).standardizedFileURL.path
         guard path.hasPrefix("/"), !path.contains("\n"),
               !configuration.applications.contains(where: { $0.executablePath == path }) else { return }
         if let index = configuration.savedProcessRoutes.firstIndex(where: { $0.executablePath == path }) {
             configuration.savedProcessRoutes[index].route = route
             configuration.savedProcessRoutes[index].enabled = true
+            if let allowLocalNetwork { configuration.savedProcessRoutes[index].allowLocalNetwork = allowLocalNetwork }
         } else {
             configuration.savedProcessRoutes.append(SavedProcessRoute(executablePath: path, route: route,
-                                                                       groupID: RoutingConfiguration.savedProcessGroupID))
+                                                                       groupID: RoutingConfiguration.savedProcessGroupID,
+                                                                       allowLocalNetwork: allowLocalNetwork ?? true))
         }
         persistAndRegenerate()
     }
@@ -697,6 +702,12 @@ final class RoutingStore: ObservableObject {
     func setProcessRouteChildPrompt(_ id: UUID, enabled: Bool) {
         guard let index = configuration.savedProcessRoutes.firstIndex(where: { $0.id == id }) else { return }
         configuration.savedProcessRoutes[index].askChildCommands = enabled
+        persistAndRegenerate()
+    }
+
+    func setProcessRouteLocalAccess(_ id: UUID, enabled: Bool) {
+        guard let index = configuration.savedProcessRoutes.firstIndex(where: { $0.id == id }) else { return }
+        configuration.savedProcessRoutes[index].allowLocalNetwork = enabled
         persistAndRegenerate()
     }
 

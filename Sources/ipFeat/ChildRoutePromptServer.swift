@@ -18,6 +18,7 @@ final class ChildRoutePromptServer {
         let id: String
         let route: String
         let use_default: Bool
+        let allow_local_network: Bool
     }
 
     private let store: RoutingStore
@@ -112,24 +113,27 @@ final class ChildRoutePromptServer {
         guard let request = try? JSONDecoder().decode(Request.self, from: input) else { return }
         let semaphore = DispatchSemaphore(value: 0)
         var route = "reject"
+        var localPermission = false
         DispatchQueue.main.async { [weak self] in
             guard let self else { semaphore.signal(); return }
-            self.presentPrompt(request) { selected in
+            self.presentPrompt(request) { selected, allowLocal in
                 route = selected
+                localPermission = allowLocal
                 semaphore.signal()
             }
         }
         semaphore.wait()
         let useDefault = route == "\u{0}policy"
         guard let data = try? JSONEncoder().encode(Reply(id: request.id, route: useDefault ? "" : route,
-                                                         use_default: useDefault)) else { return }
+                                                         use_default: useDefault,
+                                                         allow_local_network: localPermission)) else { return }
         var reply = data
         reply.append(0x0a)
         _ = reply.withUnsafeBytes { Darwin.write(fd, $0.baseAddress, $0.count) }
     }
 
-    private func presentPrompt(_ request: Request, complete: @escaping (String) -> Void) {
-        guard !request.command_path.isEmpty else { complete("reject"); return }
+    private func presentPrompt(_ request: Request, complete: @escaping (String, Bool) -> Void) {
+        guard !request.command_path.isEmpty else { complete("reject", false); return }
         let isUnknown = request.kind == "unknown"
         let appID = request.application_id.flatMap(UUID.init(uuidString:))
         let application = appID.flatMap { id in
@@ -143,7 +147,7 @@ final class ChildRoutePromptServer {
             })
         }
         guard isUnknown || application != nil || savedProcess != nil else {
-            complete("reject")
+            complete("reject", false)
             return
         }
         let parentName = application?.name ?? savedProcess.map {
@@ -153,35 +157,36 @@ final class ChildRoutePromptServer {
         let immediateParentName = request.parent_path.map { URL(fileURLWithPath: $0).lastPathComponent }
         let title = AppLanguage.localized(isUnknown ? "Route for an unlisted process" : "Child command route")
         let detail = isUnknown
-            ? String(format: AppLanguage.localized("%@ opened a public IPv4 connection. Save a route for future launches or use it once."), processName)
-            : String(format: AppLanguage.localized("%@ opened a public IPv4 connection from %@%@. Choose its route."),
+            ? String(format: AppLanguage.localized("%@ opened an IPv4 connection. Choose a route and whether to allow local networks."), processName)
+            : String(format: AppLanguage.localized("%@ opened an IPv4 connection from %@%@. Choose its route."),
                      processName, parentName,
                      immediateParentName.map { String(format: AppLanguage.localized(" through %@"), $0) } ?? "")
         let options = store.outboundTags.map {
             RoutePromptOption(label: store.configuration.outboundDisplayName(for: $0), route: .outbound($0))
         }
             + (isUnknown
-                ? [RoutePromptOption(label: AppLanguage.localized("Block public internet"), route: .block)]
-                : [RoutePromptOption(label: AppLanguage.localized("No network"), route: .block),
-                   RoutePromptOption(label: AppLanguage.localized("This Mac only"), route: .localOnly)])
+                ? [RoutePromptOption(label: AppLanguage.localized("Block other traffic"), route: .block)]
+                : [RoutePromptOption(label: AppLanguage.localized("No network"), route: .block)])
         let id = UUID()
         let panel = RoutePromptPanel(
             title: title, detail: detail, processPath: request.command_path,
             parentPath: request.parent_path, applicationName: parentName,
             isUnknown: isUnknown, options: options, offset: activePanels.count
         ) { [weak self] decision in
-            guard let self else { complete("reject"); return }
-            if case .selected(let selected) = decision {
+            guard let self else { complete("reject", false); return }
+            if case .selected(let selected, let allowLocal) = decision {
                 if isUnknown {
-                    self.store.saveProcessRoute(executablePath: request.command_path, route: selected)
+                    self.store.saveProcessRoute(executablePath: request.command_path, route: selected,
+                                                allowLocalNetwork: allowLocal)
                 } else if let appID {
                     self.store.saveChildCommandChoice(applicationID: appID,
-                                                       executablePath: request.command_path, route: selected)
+                                                       executablePath: request.command_path, route: selected,
+                                                       allowLocalNetwork: allowLocal)
                 }
             }
             self.activePanels.removeValue(forKey: id)
             DispatchQueue.main.async { [weak self] in self?.onPromptVisibilityChanged?() }
-            complete(Self.routeString(for: decision))
+            complete(Self.routeString(for: decision), Self.allowsLocalNetwork(decision))
         }
         activePanels[id] = panel
         onPromptVisibilityChanged?()
@@ -192,11 +197,18 @@ final class ChildRoutePromptServer {
         switch decision {
         case .ordinaryPolicy: return "\u{0}policy"
         case .blocked: return "reject"
-        case .selected(let route), .once(let route):
+        case .selected(let route, _), .once(let route, _):
             switch route {
             case .outbound(let tag): return tag
             case .localOnly, .block: return "reject"
             }
+        }
+    }
+
+    private static func allowsLocalNetwork(_ decision: RoutePromptDecision) -> Bool {
+        switch decision {
+        case .selected(_, let allowed), .once(_, let allowed): allowed
+        case .ordinaryPolicy, .blocked: false
         }
     }
 }

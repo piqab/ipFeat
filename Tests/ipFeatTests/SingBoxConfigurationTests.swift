@@ -244,25 +244,21 @@ final class SingBoxConfigurationTests: XCTestCase {
 
         for app in [groupedApp, blockedApp, defaultApp] {
             let matching = rules.enumerated().filter { matches(app.executablePath, rule: $0.element) }
-            let connected = try XCTUnwrap(matching.first { ($0.element["ip_cidr"] as? [String]) == [network.cidr] })
             let privateFallback = try XCTUnwrap(matching.first { ($0.element["ip_cidr"] as? [String])?.contains("192.168.0.0/16") == true })
-            XCTAssertEqual(connected.element["outbound"] as? String, network.outboundTag)
             XCTAssertEqual(privateFallback.element["outbound"] as? String, SingBoxConfigurationGenerator.localDirectTag)
-            XCTAssertLessThan(connected.offset, privateFallback.offset)
-            XCTAssertFalse(matching.contains { $0.element["ip_cidr"] == nil &&
-                ($0.element["outbound"] as? String) == SingBoxConfigurationGenerator.localDirectTag })
+            XCTAssertFalse(matching.contains { ($0.element["outbound"] as? String) == network.outboundTag })
         }
         let groupProxy = try XCTUnwrap(rules.firstIndex { matches(groupedApp.executablePath, rule: $0)
             && ($0["outbound"] as? String) == "proxy-de" })
         let localGroup = try XCTUnwrap(rules.firstIndex { matches(groupedApp.executablePath, rule: $0)
-            && ($0["outbound"] as? String) == network.outboundTag })
+            && ($0["outbound"] as? String) == SingBoxConfigurationGenerator.localDirectTag })
         XCTAssertLessThan(localGroup, groupProxy)
         XCTAssertFalse(rules.contains { matches(groupedApp.executablePath, rule: $0)
             && ($0["outbound"] as? String) == "proxy-us" })
         let blockReject = try XCTUnwrap(rules.firstIndex { matches(blockedApp.executablePath, rule: $0)
             && ($0["action"] as? String) == "reject" })
         let blockLocal = try XCTUnwrap(rules.firstIndex { matches(blockedApp.executablePath, rule: $0)
-            && ($0["outbound"] as? String) == network.outboundTag })
+            && ($0["outbound"] as? String) == SingBoxConfigurationGenerator.localDirectTag })
         XCTAssertLessThan(blockLocal, blockReject)
 
         if let binary = NewServerConfiguration.availableBinary() {
@@ -371,6 +367,30 @@ final class SingBoxConfigurationTests: XCTestCase {
         configuration.savedProcessRoutes[0].askChildCommands = false
         configuration.ensureSavedProcessGroup()
         XCTAssertFalse(configuration.savedProcessRoutes[0].askChildCommands)
+    }
+
+    func testSavedProcessLocalPermissionControlsPrivateRouteAndSurvivesCoding() throws {
+        var configuration = RoutingConfiguration(mainConfigurationJSON: mainConfiguration)
+        let process = SavedProcessRoute(executablePath: "/usr/bin/vncviewer",
+                                        route: .outbound("proxy-us"), allowLocalNetwork: false)
+        configuration.savedProcessRoutes = [process]
+        let restored = try JSONDecoder().decode(RoutingConfiguration.self,
+                                                from: JSONEncoder().encode(configuration))
+        XCTAssertFalse(restored.savedProcessRoutes[0].allowLocalNetwork)
+        let denied = try SingBoxConfigurationGenerator.liveConfiguration(for: restored).policy
+        let deniedRules = try XCTUnwrap((JSONSerialization.jsonObject(with: denied) as? [String: Any])?["rules"] as? [[String: Any]])
+        XCTAssertFalse(deniedRules.contains { ($0["process_path"] as? [String])?.contains(process.executablePath) == true &&
+            ($0["outbound"] as? String) == SingBoxConfigurationGenerator.localDirectTag })
+        XCTAssertTrue(deniedRules.contains { ($0["process_path"] as? [String])?.contains(process.executablePath) == true &&
+            ($0["action"] as? String) == "reject" &&
+            ($0["ip_cidr"] as? [String])?.contains("192.168.0.0/16") == true })
+
+        configuration.savedProcessRoutes[0].allowLocalNetwork = true
+        let allowed = try SingBoxConfigurationGenerator.liveConfiguration(for: configuration).policy
+        let allowedRules = try XCTUnwrap((JSONSerialization.jsonObject(with: allowed) as? [String: Any])?["rules"] as? [[String: Any]])
+        XCTAssertTrue(allowedRules.contains { ($0["process_path"] as? [String])?.contains(process.executablePath) == true &&
+            ($0["outbound"] as? String) == SingBoxConfigurationGenerator.localDirectTag &&
+            ($0["ip_cidr"] as? [String])?.contains("192.168.0.0/16") == true })
     }
 
     func testManagedRulesComeBeforeMainConfigurationRules() throws {
@@ -706,7 +726,7 @@ final class SingBoxConfigurationTests: XCTestCase {
         })
     }
 
-    func testLocalNetworkUsesConnectedInterfaceBeforePrivateFallbackAndReject() throws {
+    func testLocalNetworkUsesDynamicDirectBeforeReject() throws {
         let en0 = try XCTUnwrap(LocalIPv4Network(
             interface: "en0", address: 0xc0a8_0b64, mask: 0xffff_ff00
         ))
@@ -727,21 +747,19 @@ final class SingBoxConfigurationTests: XCTestCase {
         )
         let root = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
         let outbounds = try XCTUnwrap(root["outbounds"] as? [[String: Any]])
-        let lan = try XCTUnwrap(outbounds.first { ($0["tag"] as? String) == en0.outboundTag })
+        let lan = try XCTUnwrap(outbounds.first { ($0["tag"] as? String) == SingBoxConfigurationGenerator.localDirectTag })
         XCTAssertEqual(lan["type"] as? String, "direct")
-        XCTAssertEqual(lan["bind_interface"] as? String, "en0")
+        XCTAssertNil(lan["bind_interface"])
 
         let route = try XCTUnwrap(root["route"] as? [String: Any])
         let rules = try XCTUnwrap(route["rules"] as? [[String: Any]])
         let appRules = rules.filter { matches(app.executablePath, rule: $0) }
-        let en0Index = try XCTUnwrap(appRules.firstIndex { ($0["ip_cidr"] as? [String]) == [en0.cidr] })
         let fallbackIndex = try XCTUnwrap(appRules.firstIndex {
             ($0["outbound"] as? String) == SingBoxConfigurationGenerator.localDirectTag
         })
         let rejectIndex = try XCTUnwrap(appRules.firstIndex { ($0["action"] as? String) == "reject" })
-        XCTAssertLessThan(en0Index, fallbackIndex)
         XCTAssertLessThan(fallbackIndex, rejectIndex)
-        XCTAssertEqual(appRules[en0Index]["outbound"] as? String, en0.outboundTag)
+        XCTAssertFalse(appRules.contains { ($0["outbound"] as? String) == en0.outboundTag })
 
         let binary = "/opt/homebrew/bin/sing-box"
         if FileManager.default.isExecutableFile(atPath: binary) {

@@ -164,6 +164,7 @@ struct ChildCommandChoice: Identifiable, Codable, Equatable, Sendable {
     var applicationID: UUID
     var executablePath: String
     var route: DefaultRoute
+    var allowLocalNetwork: Bool? = nil
 }
 
 struct SavedProcessRoute: Identifiable, Codable, Equatable, Sendable {
@@ -173,17 +174,20 @@ struct SavedProcessRoute: Identifiable, Codable, Equatable, Sendable {
     var groupID: UUID? = nil
     var enabled = true
     var askChildCommands = true
+    var allowLocalNetwork = true
 
-    private enum CodingKeys: String, CodingKey { case id, executablePath, route, groupID, enabled, askChildCommands }
+    private enum CodingKeys: String, CodingKey { case id, executablePath, route, groupID, enabled, askChildCommands, allowLocalNetwork }
 
     init(id: UUID = UUID(), executablePath: String, route: DefaultRoute,
-         groupID: UUID? = nil, enabled: Bool = true, askChildCommands: Bool = true) {
+         groupID: UUID? = nil, enabled: Bool = true, askChildCommands: Bool = true,
+         allowLocalNetwork: Bool = true) {
         self.id = id
         self.executablePath = executablePath
         self.route = route
         self.groupID = groupID
         self.enabled = enabled
         self.askChildCommands = askChildCommands
+        self.allowLocalNetwork = allowLocalNetwork
     }
 
     init(from decoder: Decoder) throws {
@@ -194,6 +198,7 @@ struct SavedProcessRoute: Identifiable, Codable, Equatable, Sendable {
         groupID = try values.decodeIfPresent(UUID.self, forKey: .groupID)
         enabled = try values.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
         askChildCommands = try values.decodeIfPresent(Bool.self, forKey: .askChildCommands) ?? false
+        allowLocalNetwork = try values.decodeIfPresent(Bool.self, forKey: .allowLocalNetwork) ?? true
     }
 }
 

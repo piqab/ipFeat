@@ -292,7 +292,6 @@
 "Add domain rule" = "Add domain rule";
 "Search domains" = "Search domains";
 "For example: *.com → direct, *.blabla.eu → proxy" = "For example: *.com → direct, *.blabla.eu → proxy";
-"Rules apply to every program before its normal route. A blocked program stays blocked. More specific domains win. Install patch 1.14.4-8 to skip process prompts for matching domains. Only IPv4 connections are routed." = "Rules apply to every program before its normal route. A blocked program stays blocked. More specific domains win. Install patch 1.14.4-8 to skip process prompts for matching domains. Only IPv4 connections are routed.";
 "Domain route" = "Domain route";
 "Use an exact name such as example.com or a subdomain mask such as *.example.com. The mask does not include example.com itself." = "Use an exact name such as example.com or a subdomain mask such as *.example.com. The mask does not include example.com itself.";
 "Enabled" = "Enabled";
@@ -395,4 +394,15 @@
 "Individual routes" = "Individual routes";
 "Each member keeps its own route." = "Each member keeps its own route.";
 "The group route applies to every member." = "The group route applies to every member.";
-"At the first public IPv4 connection of an unknown child process, ipFeat asks for its route and saves the answer." = "At the first public IPv4 connection of an unknown child process, ipFeat asks for its route and saves the answer.";
+"Allow local networks directly" = "Allow local networks directly";
+"Local networks" = "Local networks";
+"Block other traffic" = "Block other traffic";
+"%@ opened an IPv4 connection. Choose a route and whether to allow local networks." = "%@ opened an IPv4 connection. Choose a route and whether to allow local networks.";
+"%@ opened an IPv4 connection from %@%@. Choose its route." = "%@ opened an IPv4 connection from %@%@. Choose its route.";
+"At the first IPv4 connection of an unknown child process, ipFeat asks for its route and saves the answer." = "At the first IPv4 connection of an unknown child process, ipFeat asks for its route and saves the answer.";
+"Rules apply to every program before its normal route. A blocked program stays blocked. More specific domains win. Install patch 1.14.4-9 for process prompts on local IPv4. Only IPv4 connections are routed." = "Rules apply to every program before its normal route. A blocked program stays blocked. More specific domains win. Install patch 1.14.4-9 for process prompts on local IPv4. Only IPv4 connections are routed.";
+"At the first IPv4 connection of an unlisted app, command or background process, including local networks. Save route adds a permanent rule; Use once applies only to this launch. Requires patch 1.14.4-9. After 20 seconds without an answer, the connection is blocked; the window stays open for later connections." = "At the first IPv4 connection of an unlisted app, command or background process, including local networks. Save route adds a permanent rule; Use once applies only to this launch. Requires patch 1.14.4-9. After 20 seconds without an answer, the connection is blocked; the window stays open for later connections.";
+"Patch 1.14.4-9 prompts for every unlisted IPv4 process and selects local interfaces dynamically." = "Patch 1.14.4-9 prompts for every unlisted IPv4 process and selects local interfaces dynamically.";
+"Patch 1.14.4-9 active · local access and traffic counters are available." = "Patch 1.14.4-9 active · local access and traffic counters are available.";
+"Patch 1.14.4-9 adds live rules, IPv4 prompts and dynamic local access." = "Patch 1.14.4-9 adds live rules, IPv4 prompts and dynamic local access.";
+"Uses the application's existing local network permission" = "Uses the application's existing local network permission";

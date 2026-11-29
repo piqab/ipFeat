@@ -158,7 +158,7 @@ struct RoutingSettingsView: View {
                         }.buttonStyle(.borderless)
                     }
                 }
-                Text("Rules apply to every program before its normal route. A blocked program stays blocked. More specific domains win. Install patch 1.14.4-8 to skip process prompts for matching domains. Only IPv4 connections are routed.")
+                Text("Rules apply to every program before its normal route. A blocked program stays blocked. More specific domains win. Install patch 1.14.4-9 for process prompts on local IPv4. Only IPv4 connections are routed.")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
@@ -222,7 +222,7 @@ struct RoutingSettingsView: View {
                 .foregroundStyle(.secondary)
             Toggle("Ask for a route for unlisted processes", isOn: .constant(true))
                 .disabled(true)
-            Text("At the first public IPv4 connection of an unlisted app, command or background process. Save route adds a permanent rule in Programs → Saved from route prompts; Use once applies only to this launch. Requires patch 1.14.4-8. After 20 seconds without an answer, the first connection is blocked; the window stays open for later connections.")
+            Text("At the first IPv4 connection of an unlisted app, command or background process, including local networks. Save route adds a permanent rule; Use once applies only to this launch. Requires patch 1.14.4-9. After 20 seconds without an answer, the connection is blocked; the window stays open for later connections.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
@@ -568,6 +568,11 @@ struct RoutingSettingsView: View {
                 set: { store.setProcessRouteChildPrompt(route.id, enabled: $0) }
             ))
             .controlSize(.small)
+            Toggle("Allow local networks directly", isOn: Binding(
+                get: { store.configuration.savedProcessRoutes.first(where: { $0.id == route.id })?.allowLocalNetwork ?? false },
+                set: { store.setProcessRouteLocalAccess(route.id, enabled: $0) }
+            ))
+            .controlSize(.small)
             if route.askChildCommands {
                 childCommandChoicesView(parentID: route.id)
             }
@@ -830,7 +835,7 @@ struct RoutingSettingsView: View {
 
     private func childCommandChoicesView(parentID: UUID) -> some View {
         VStack(alignment: .leading, spacing: 5) {
-            Text("At the first public IPv4 connection of an unknown child process, ipFeat asks for its route and saves the answer.")
+            Text("At the first IPv4 connection of an unknown child process, ipFeat asks for its route and saves the answer.")
                 .font(.caption).foregroundStyle(.secondary)
             ForEach(store.configuration.childCommandChoices
                 .filter { $0.applicationID == parentID }
@@ -850,6 +855,13 @@ struct RoutingSettingsView: View {
                         Text("This Mac only").tag(DefaultRoute.localOnly)
                         Text("No network").tag(DefaultRoute.block)
                     }
+                    Toggle("Local networks", isOn: Binding(
+                        get: { store.configuration.childCommandChoices.first(where: { $0.id == choice.id })?.allowLocalNetwork ?? true },
+                        set: { store.saveChildCommandChoice(applicationID: parentID,
+                                                             executablePath: choice.executablePath,
+                                                             route: choice.route, allowLocalNetwork: $0) }
+                    ))
+                    .controlSize(.small)
                     Button(role: .destructive) { store.removeChildCommandChoice(choice) } label: {
                         Image(systemName: "trash")
                     }.buttonStyle(.borderless)

@@ -11,8 +11,6 @@
 "Locate %@" = "Найдите %@";
 "Route for an unlisted process" = "Маршрут для незарегистрированного процесса";
 "Child command route" = "Маршрут дочерней команды";
-"%@ opened a public IPv4 connection. Save a route for future launches or use it once." = "%@ открыл соединение с публичным IPv4. Сохраните маршрут для будущих запусков или выберите его на один раз.";
-"%@ opened a public IPv4 connection from %@%@. Choose its route." = "%@ открыл соединение с публичным IPv4 из %@%@. Выберите маршрут.";
 "an application" = "программы";
 " through %@" = " через %@";
 "No network" = "Без сети";
@@ -36,7 +34,6 @@
 "Add several cloud or local models and select the one used by the ? button in a route prompt. AI only explains the process; you choose the route." = "Добавьте облачные или локальные модели и выберите модель для кнопки «?» в запросе маршрута. ИИ объясняет назначение процесса; маршрут выбираете вы.";
 "Ask AI what this process may be" = "Спросите, что это за процесс";
 "Ask for a route for unlisted processes" = "Запросить маршрут для незарегистрированных процессов";
-"At the first public IPv4 connection of an unlisted app, command or background process. Save route adds a permanent rule in Programs → Saved from route prompts; Use once applies only to this launch. Requires patch 1.14.4-8. After 20 seconds without an answer, the first connection is blocked; the window stays open for later connections." = "При первом соединении с публичным IPv4 незарегистрированной программы, команды или фонового процесса будет предложен маршрут. «Сохранить маршрут» добавит постоянное правило в раздел «Программы → Сохранено из запросов». «На один раз» действует только для текущего запуска. Требуется патч 1.14.4-8. Через 20 секунд без ответа первое соединение блокируется, но окно остаётся открытым для следующих соединений.";
 "Block public internet" = "Блокировать публичный интернет";
 "Category" = "Категория";
 "DeepSeek · Anthropic-compatible" = "DeepSeek · совместимо с Anthropic";
@@ -122,7 +119,6 @@
 "Add domain rule" = "Добавить доменное правило";
 "Search domains" = "Поиск доменов";
 "For example: *.com → direct, *.blabla.eu → proxy" = "Например: *.com → direct, *.blabla.eu → proxy";
-"Rules apply to every program before its normal route. A blocked program stays blocked. More specific domains win. Install patch 1.14.4-8 to skip process prompts for matching domains. Only IPv4 connections are routed." = "Правила действуют для всех программ до их обычного маршрута. Заблокированная программа остаётся заблокированной. Более точные домены имеют приоритет. Установите патч 1.14.4-8, чтобы совпавшие домены не вызывали запрос маршрута. Маршрутизируется только IPv4.";
 "Domain route" = "Доменный маршрут";
 "Use an exact name such as example.com or a subdomain mask such as *.example.com. The mask does not include example.com itself." = "Укажите точное имя, например example.com, или маску поддоменов, например *.example.com. Маска не включает сам example.com.";
 "Enabled" = "Включено";
@@ -225,4 +221,15 @@
 "Individual routes" = "Индивидуальные маршруты";
 "Each member keeps its own route." = "У каждого участника остаётся собственный маршрут.";
 "The group route applies to every member." = "Маршрут группы действует для всех участников.";
-"At the first public IPv4 connection of an unknown child process, ipFeat asks for its route and saves the answer." = "При первом внешнем IPv4-соединении неизвестного дочернего процесса ipFeat спросит маршрут и сохранит выбор.";
+"Allow local networks directly" = "Разрешить локальные сети напрямую";
+"Local networks" = "Локальные сети";
+"Block other traffic" = "Блокировать остальной трафик";
+"%@ opened an IPv4 connection. Choose a route and whether to allow local networks." = "%@ открыл IPv4-соединение. Выберите маршрут и доступ к локальным сетям.";
+"%@ opened an IPv4 connection from %@%@. Choose its route." = "%@ открыл IPv4-соединение из %@%@. Выберите маршрут.";
+"At the first IPv4 connection of an unknown child process, ipFeat asks for its route and saves the answer." = "При первом IPv4-соединении неизвестного дочернего процесса ipFeat спросит маршрут и сохранит выбор.";
+"Rules apply to every program before its normal route. A blocked program stays blocked. More specific domains win. Install patch 1.14.4-9 for process prompts on local IPv4. Only IPv4 connections are routed." = "Правила действуют для всех программ до обычного маршрута. Заблокированная программа остаётся заблокированной. Более точные домены имеют приоритет. Установите патч 1.14.4-9 для запросов при локальных IPv4-соединениях. Маршрутизируется только IPv4.";
+"At the first IPv4 connection of an unlisted app, command or background process, including local networks. Save route adds a permanent rule; Use once applies only to this launch. Requires patch 1.14.4-9. After 20 seconds without an answer, the connection is blocked; the window stays open for later connections." = "При первом IPv4-соединении незарегистрированной программы, команды или фонового процесса, включая локальные сети, появится запрос. «Сохранить маршрут» создаёт постоянное правило; «На один раз» действует до завершения процесса. Требуется патч 1.14.4-9. Через 20 секунд без ответа соединение блокируется, а окно остаётся открытым.";
+"Patch 1.14.4-9 prompts for every unlisted IPv4 process and selects local interfaces dynamically." = "Патч 1.14.4-9 спрашивает маршрут у каждого неучтённого IPv4-процесса и выбирает локальный интерфейс динамически.";
+"Patch 1.14.4-9 active · local access and traffic counters are available." = "Патч 1.14.4-9 активен · доступны локальные сети и счётчики трафика.";
+"Patch 1.14.4-9 adds live rules, IPv4 prompts and dynamic local access." = "Патч 1.14.4-9 добавляет обновление правил без перезапуска, запросы IPv4 и динамический доступ к локальным сетям.";
+"Uses the application's existing local network permission" = "Использует уже заданный для программы доступ к локальной сети";

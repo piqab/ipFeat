@@ -126,8 +126,6 @@
 "Внешний IP маршрута (программа выключена):" = "路由公网 IP（程序已禁用）：";
 "Route for an unlisted process" = "未登记进程的路由";
 "Child command route" = "子命令路由";
-"%@ opened a public IPv4 connection. Save a route for future launches or use it once." = "%@ 已连接公网 IPv4。可保存路由供以后启动时使用，也可仅本次使用。";
-"%@ opened a public IPv4 connection from %@%@. Choose its route." = "%@ 从 %@%@ 发起公网 IPv4 连接。请选择路由。";
 "an application" = "某个应用程序";
 " through %@" = "（经由 %@）";
 "No network" = "无网络";
@@ -181,7 +179,6 @@
 "Add several cloud or local models and select the one used by the ? button in a route prompt. AI only explains the process; you choose the route." = "可添加多个云端或本地模型，并选择路由询问窗口中“?”按钮使用的模型。AI 只解释进程用途；路由由您选择。";
 "Ask AI what this process may be" = "询问 AI 此进程的用途";
 "Ask for a route for unlisted processes" = "询问未列出进程的路径";
-"At the first public IPv4 connection of an unlisted app, command or background process. Save route adds a permanent rule in Programs → Saved from route prompts; Use once applies only to this launch. Requires patch 1.14.4-8. After 20 seconds without an answer, the first connection is blocked; the window stays open for later connections." = "未列出的应用、命令或后台进程首次连接公网 IPv4 时询问路由。“保存路由”会在“程序 → 从路由询问窗口保存”中添加永久规则；“仅本次使用”只对本次启动有效。需要补丁 1.14.4-8。20 秒内未选择时，首次连接会被阻止，但窗口会保持打开以处理后续连接。";
 "Block public internet" = "阻止公网访问";
 "Category" = "类别";
 "DNS A-запись домена должна вести на публичный IPv4 VPS. Откройте на VPS порты 80 и 443 для получения сертификата ACME; для Hysteria2 откройте также выбранный UDP-порт." = "域名的 DNS A 记录必须指向 VPS 的公网 IPv4。为获取 ACME 证书，请在 VPS 上开放 80 和 443 端口；使用 Hysteria2 时，还需开放所选 UDP 端口。";
@@ -360,7 +357,6 @@
 "Add domain rule" = "添加域名规则";
 "Search domains" = "搜索域名";
 "For example: *.com → direct, *.blabla.eu → proxy" = "例如：*.com → direct，*.blabla.eu → proxy";
-"Rules apply to every program before its normal route. A blocked program stays blocked. More specific domains win. Install patch 1.14.4-8 to skip process prompts for matching domains. Only IPv4 connections are routed." = "规则先于应用的常规路由应用于所有程序。已阻止的程序仍被阻止。更具体的域名优先。安装补丁 1.14.4-8 后，匹配域名不会触发进程路由询问。仅路由 IPv4 连接。";
 "Domain route" = "域名路由";
 "Use an exact name such as example.com or a subdomain mask such as *.example.com. The mask does not include example.com itself." = "输入精确域名（如 example.com）或子域名掩码（如 *.example.com）。掩码不包含 example.com 本身。";
 "Enabled" = "已启用";
@@ -463,4 +459,15 @@
 "Individual routes" = "独立路由";
 "Each member keeps its own route." = "每个成员保留自己的路由。";
 "The group route applies to every member." = "分组路由适用于所有成员。";
-"At the first public IPv4 connection of an unknown child process, ipFeat asks for its route and saves the answer." = "未知子进程首次连接公网 IPv4 时，ipFeat 会询问并保存所选路由。";
+"Allow local networks directly" = "允许直接访问本地网络";
+"Local networks" = "本地网络";
+"Block other traffic" = "阻止其他流量";
+"%@ opened an IPv4 connection. Choose a route and whether to allow local networks." = "%@ 发起了 IPv4 连接。请选择路由以及是否允许本地网络访问。";
+"%@ opened an IPv4 connection from %@%@. Choose its route." = "%@ 从 %@%@ 发起了 IPv4 连接。请选择路由。";
+"At the first IPv4 connection of an unknown child process, ipFeat asks for its route and saves the answer." = "未知子进程首次发起 IPv4 连接时，ipFeat 会询问并保存所选路由。";
+"Rules apply to every program before its normal route. A blocked program stays blocked. More specific domains win. Install patch 1.14.4-9 for process prompts on local IPv4. Only IPv4 connections are routed." = "规则先于程序的常规路由应用。已阻止的程序仍被阻止。更具体的域名优先。安装补丁 1.14.4-9 后，本地 IPv4 连接也会触发进程询问。仅路由 IPv4 连接。";
+"At the first IPv4 connection of an unlisted app, command or background process, including local networks. Save route adds a permanent rule; Use once applies only to this launch. Requires patch 1.14.4-9. After 20 seconds without an answer, the connection is blocked; the window stays open for later connections." = "未列出的应用、命令或后台进程首次发起 IPv4 连接时会询问路由，包括本地网络。保存路由会创建永久规则；仅本次使用只对当前进程有效。需要补丁 1.14.4-9。20 秒内未回答则阻止该连接，窗口会保持打开。";
+"Patch 1.14.4-9 prompts for every unlisted IPv4 process and selects local interfaces dynamically." = "补丁 1.14.4-9 会询问每个未列出的 IPv4 进程，并动态选择本地接口。";
+"Patch 1.14.4-9 active · local access and traffic counters are available." = "补丁 1.14.4-9 已启用 · 可使用本地网络访问和流量统计。";
+"Patch 1.14.4-9 adds live rules, IPv4 prompts and dynamic local access." = "补丁 1.14.4-9 增加实时规则、IPv4 询问和动态本地网络访问。";
+"Uses the application's existing local network permission" = "使用该应用现有的本地网络访问权限";
