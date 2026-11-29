@@ -391,3 +391,8 @@
 "Period upload ↑" = "Period upload ↑";
 "Route A–Z" = "Route A–Z";
 "Route Z–A" = "Route Z–A";
+"Ask for child process routes" = "Ask for child process routes";
+"Individual routes" = "Individual routes";
+"Each member keeps its own route." = "Each member keeps its own route.";
+"The group route applies to every member." = "The group route applies to every member.";
+"At the first public IPv4 connection of an unknown child process, ipFeat asks for its route and saves the answer." = "At the first public IPv4 connection of an unknown child process, ipFeat asks for its route and saves the answer.";

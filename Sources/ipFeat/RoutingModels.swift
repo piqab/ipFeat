@@ -66,14 +66,22 @@ struct RoutingGroup: Identifiable, Codable, Equatable, Sendable {
     var name: String
     var profileID: UUID?
     var color: RoutingGroupColor = .blue
+    var usesIndividualRoutes = false
 
-    private enum CodingKeys: String, CodingKey { case id, name, profileID, color }
+    var displayName: String {
+        id == RoutingConfiguration.savedProcessGroupID && name == "Saved from route prompts"
+            ? AppLanguage.localized(name) : name
+    }
 
-    init(id: UUID = UUID(), name: String, profileID: UUID?, color: RoutingGroupColor = .blue) {
+    private enum CodingKeys: String, CodingKey { case id, name, profileID, color, usesIndividualRoutes }
+
+    init(id: UUID = UUID(), name: String, profileID: UUID?, color: RoutingGroupColor = .blue,
+         usesIndividualRoutes: Bool = false) {
         self.id = id
         self.name = name
         self.profileID = profileID
         self.color = color
+        self.usesIndividualRoutes = usesIndividualRoutes
     }
 
     init(from decoder: Decoder) throws {
@@ -82,6 +90,7 @@ struct RoutingGroup: Identifiable, Codable, Equatable, Sendable {
         name = try values.decode(String.self, forKey: .name)
         profileID = try values.decodeIfPresent(UUID.self, forKey: .profileID)
         color = try values.decodeIfPresent(RoutingGroupColor.self, forKey: .color) ?? .blue
+        usesIndividualRoutes = try values.decodeIfPresent(Bool.self, forKey: .usesIndividualRoutes) ?? false
     }
 }
 
@@ -163,16 +172,18 @@ struct SavedProcessRoute: Identifiable, Codable, Equatable, Sendable {
     var route: DefaultRoute
     var groupID: UUID? = nil
     var enabled = true
+    var askChildCommands = true
 
-    private enum CodingKeys: String, CodingKey { case id, executablePath, route, groupID, enabled }
+    private enum CodingKeys: String, CodingKey { case id, executablePath, route, groupID, enabled, askChildCommands }
 
     init(id: UUID = UUID(), executablePath: String, route: DefaultRoute,
-         groupID: UUID? = nil, enabled: Bool = true) {
+         groupID: UUID? = nil, enabled: Bool = true, askChildCommands: Bool = true) {
         self.id = id
         self.executablePath = executablePath
         self.route = route
         self.groupID = groupID
         self.enabled = enabled
+        self.askChildCommands = askChildCommands
     }
 
     init(from decoder: Decoder) throws {
@@ -182,6 +193,7 @@ struct SavedProcessRoute: Identifiable, Codable, Equatable, Sendable {
         route = try values.decode(DefaultRoute.self, forKey: .route)
         groupID = try values.decodeIfPresent(UUID.self, forKey: .groupID)
         enabled = try values.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        askChildCommands = try values.decodeIfPresent(Bool.self, forKey: .askChildCommands) ?? false
     }
 }
 
@@ -241,6 +253,8 @@ struct DomainRouteRule: Identifiable, Codable, Equatable, Sendable {
 }
 
 struct RoutingConfiguration: Codable, Equatable, Sendable {
+    static let savedProcessGroupID = UUID(uuidString: "8BB858BB-93AB-4D83-B325-26D45EF0B004")!
+
     var profiles: [RoutingProfile] = []
     var groups: [RoutingGroup] = []
     var applications: [RoutedApplication] = []
@@ -255,12 +269,27 @@ struct RoutingConfiguration: Codable, Equatable, Sendable {
     var webKitProfileID: UUID?
     // Decoding old settings: an enabled switch means the profile using `proxy`.
     var webKitProxyEnabled = false
-    var askUnknownProcesses = false
     var selfProxySeeded = false
     var redirects: [ApplicationRedirect] = []
     var domainRules: [DomainRouteRule] = []
     var clientConnections: [ClientConnection] = []
     var usesManagedServerConfiguration = true
+
+    mutating func ensureSavedProcessGroup() {
+        if !groups.contains(where: { $0.id == Self.savedProcessGroupID }) {
+            groups.insert(RoutingGroup(id: Self.savedProcessGroupID, name: "Saved from route prompts",
+                                       profileID: nil, color: .purple, usesIndividualRoutes: true), at: 0)
+        }
+        if let index = groups.firstIndex(where: { $0.id == Self.savedProcessGroupID }) {
+            groups[index].usesIndividualRoutes = true
+            groups[index].profileID = nil
+        }
+        let knownGroupIDs = Set(groups.map(\.id))
+        for index in savedProcessRoutes.indices {
+            if let groupID = savedProcessRoutes[index].groupID, knownGroupIDs.contains(groupID) { continue }
+            savedProcessRoutes[index].groupID = Self.savedProcessGroupID
+        }
+    }
 
     func outboundDisplayName(for tag: String) -> String {
         let matching = profiles.filter { $0.kind == .outbound && $0.outboundTag == tag }
@@ -271,7 +300,7 @@ struct RoutingConfiguration: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case profiles, groups, applications, commands, childCommandChoices, savedProcessRoutes, singBoxAlwaysOn, serviceStartsAtBoot
-        case globalStartupKillSwitch, mainConfigurationJSON, defaultRoute, webKitProfileID, webKitProxyEnabled, askUnknownProcesses
+        case globalStartupKillSwitch, mainConfigurationJSON, defaultRoute, webKitProfileID, webKitProxyEnabled
         case selfProxySeeded, redirects, domainRules, clientConnections, usesManagedServerConfiguration
     }
 
@@ -287,8 +316,7 @@ struct RoutingConfiguration: Codable, Equatable, Sendable {
         redirects: [ApplicationRedirect] = [],
         defaultRoute: DefaultRoute? = nil,
         webKitProfileID: UUID? = nil,
-        webKitProxyEnabled: Bool = false,
-        askUnknownProcesses: Bool = false
+        webKitProxyEnabled: Bool = false
     ) {
         self.profiles = profiles
         self.groups = groups
@@ -302,7 +330,6 @@ struct RoutingConfiguration: Codable, Equatable, Sendable {
         self.defaultRoute = defaultRoute
         self.webKitProfileID = webKitProfileID
         self.webKitProxyEnabled = webKitProxyEnabled
-        self.askUnknownProcesses = askUnknownProcesses
         self.redirects = redirects
     }
 
@@ -322,7 +349,6 @@ struct RoutingConfiguration: Codable, Equatable, Sendable {
         defaultRoute = try values.decodeIfPresent(DefaultRoute.self, forKey: .defaultRoute)
         webKitProfileID = try values.decodeIfPresent(UUID.self, forKey: .webKitProfileID)
         webKitProxyEnabled = try values.decodeIfPresent(Bool.self, forKey: .webKitProxyEnabled) ?? false
-        askUnknownProcesses = try values.decodeIfPresent(Bool.self, forKey: .askUnknownProcesses) ?? false
         selfProxySeeded = try values.decodeIfPresent(Bool.self, forKey: .selfProxySeeded) ?? false
         redirects = try values.decodeIfPresent([ApplicationRedirect].self, forKey: .redirects) ?? []
         domainRules = try values.decodeIfPresent([DomainRouteRule].self, forKey: .domainRules) ?? []

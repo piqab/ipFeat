@@ -67,8 +67,7 @@ final class SingBoxConfigurationTests: XCTestCase {
     }
 
     func testDisabledSavedPromptRouteDoesNotSuppressPrompt() throws {
-        var configuration = RoutingConfiguration(mainConfigurationJSON: mainConfiguration,
-                                                 askUnknownProcesses: true)
+        var configuration = RoutingConfiguration(mainConfigurationJSON: mainConfiguration)
         configuration.savedProcessRoutes = [SavedProcessRoute(
             executablePath: "/usr/bin/curl", route: .outbound("proxy-us"), enabled: false
         )]
@@ -86,7 +85,6 @@ final class SingBoxConfigurationTests: XCTestCase {
         let before = RoutingConfiguration(profiles: [profile], mainConfigurationJSON: mainConfiguration)
         var after = before
         after.applications = [app]
-        after.askUnknownProcesses = true
         after.childCommandChoices = [ChildCommandChoice(applicationID: app.id,
                                                         executablePath: "/usr/bin/ssh",
                                                         route: .outbound("proxy-us"))]
@@ -296,12 +294,70 @@ final class SingBoxConfigurationTests: XCTestCase {
         XCTAssertTrue(try JSONDecoder().decode(RoutedApplication.self, from: JSONEncoder().encode(updated)).allowLocalNetwork)
     }
 
-    func testUnknownProcessPromptDefaultsOffInOlderConfiguration() throws {
+    func testUnknownProcessPromptAlwaysEnabledAfterLoadingOlderConfiguration() throws {
         let configuration = RoutingConfiguration()
         var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(configuration)) as? [String: Any])
-        object.removeValue(forKey: "askUnknownProcesses")
+        object["askUnknownProcesses"] = false
         let decoded = try JSONDecoder().decode(RoutingConfiguration.self, from: JSONSerialization.data(withJSONObject: object))
-        XCTAssertFalse(decoded.askUnknownProcesses)
+        let policy = try SingBoxConfigurationGenerator.liveConfiguration(for: decoded).policy
+        let document = try XCTUnwrap(JSONSerialization.jsonObject(with: policy) as? [String: Any])
+        XCTAssertEqual(document["ask_unknown_processes"] as? Bool, true)
+    }
+
+    func testSavedProcessGroupKeepsRoutesAndPromptsForChildren() throws {
+        let parent = SavedProcessRoute(executablePath: "/Applications/Cursor.app/Contents/MacOS/Cursor",
+                                       route: .outbound("proxy-us"))
+        var configuration = RoutingConfiguration(mainConfigurationJSON: mainConfiguration)
+        configuration.savedProcessRoutes = [parent]
+        configuration.ensureSavedProcessGroup()
+        XCTAssertEqual(configuration.savedProcessRoutes[0].groupID, RoutingConfiguration.savedProcessGroupID)
+        XCTAssertTrue(configuration.groups[0].usesIndividualRoutes)
+        configuration.childCommandChoices = [ChildCommandChoice(applicationID: parent.id,
+                                                                 executablePath: "/usr/bin/ssh",
+                                                                 route: .outbound("proxy-de"))]
+        let live = try SingBoxConfigurationGenerator.liveConfiguration(for: configuration)
+        let policyData = live.policy
+        let policy = try XCTUnwrap(JSONSerialization.jsonObject(with: policyData) as? [String: Any])
+        let prompts = try XCTUnwrap(policy["prompts"] as? [[String: Any]])
+        let parentPrompt = try XCTUnwrap(prompts.first { ($0["application_id"] as? String) == parent.id.uuidString })
+        let patterns = try XCTUnwrap(parentPrompt["process_path_regex"] as? [String])
+        XCTAssertTrue(try patterns.contains { pattern in
+            try NSRegularExpression(pattern: pattern).firstMatch(in: parent.executablePath,
+                range: NSRange(parent.executablePath.startIndex..., in: parent.executablePath)) != nil
+        })
+        let rules = try XCTUnwrap(policy["rules"] as? [[String: Any]])
+        XCTAssertTrue(rules.contains { ($0["process_path"] as? [String])?.contains(parent.executablePath) == true &&
+            ($0["outbound"] as? String) == "proxy-us" && $0["ip_cidr"] == nil })
+        XCTAssertTrue(rules.contains { ($0["process_path"] as? [String]) == ["/usr/bin/ssh"] &&
+            $0["ancestor_process_path_regex"] != nil && ($0["outbound"] as? String) == "proxy-de" })
+        if let binary = ProcessInfo.processInfo.environment["IPFEAT_PATCHED_SING_BOX"] {
+            let baseURL = FileManager.default.temporaryDirectory.appendingPathComponent("ipfeat-saved-parent-\(UUID()).json")
+            let policyURL = FileManager.default.temporaryDirectory.appendingPathComponent("ipfeat-saved-parent-policy-\(UUID()).json")
+            defer {
+                try? FileManager.default.removeItem(at: baseURL)
+                try? FileManager.default.removeItem(at: policyURL)
+            }
+            try live.base.write(to: baseURL)
+            try live.policy.write(to: policyURL)
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: binary)
+            process.arguments = ["check", "-c", baseURL.path, "--ipfeat-policy", policyURL.path]
+            let output = Pipe()
+            process.standardError = output
+            try process.run()
+            process.waitUntilExit()
+            XCTAssertEqual(process.terminationStatus, 0,
+                           String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self))
+        }
+    }
+
+    func testLegacySavedRouteKeepsChildPromptOffWhileNewRouteDefaultsOn() throws {
+        let fresh = SavedProcessRoute(executablePath: "/usr/bin/git", route: .outbound("proxy-us"))
+        XCTAssertTrue(fresh.askChildCommands)
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(fresh)) as? [String: Any])
+        object.removeValue(forKey: "askChildCommands")
+        let legacy = try JSONDecoder().decode(SavedProcessRoute.self, from: JSONSerialization.data(withJSONObject: object))
+        XCTAssertFalse(legacy.askChildCommands)
     }
 
     func testManagedRulesComeBeforeMainConfigurationRules() throws {

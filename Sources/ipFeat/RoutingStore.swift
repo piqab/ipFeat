@@ -29,6 +29,7 @@ final class RoutingStore: ObservableObject {
         // Retire global terminal-command rules; app child choices and saved
         // process routes remain separate and continue to work.
         configuration.commands.removeAll()
+        configuration.ensureSavedProcessGroup()
         if let data = UserDefaults.standard.data(forKey: Self.historyKey),
            let saved = try? JSONDecoder().decode([ConfigurationRevision].self, from: data) {
             configurationHistory = saved
@@ -125,12 +126,6 @@ final class RoutingStore: ObservableObject {
         guard configuration.webKitProfileID != id || configuration.webKitProxyEnabled else { return }
         configuration.webKitProfileID = id
         configuration.webKitProxyEnabled = false
-        persistAndRegenerate()
-    }
-
-    func setAskUnknownProcesses(_ enabled: Bool) {
-        guard configuration.askUnknownProcesses != enabled else { return }
-        configuration.askUnknownProcesses = enabled
         persistAndRegenerate()
     }
 
@@ -452,6 +447,7 @@ final class RoutingStore: ObservableObject {
     static func prepareRestoredConfiguration(_ original: RoutingConfiguration) -> (configuration: RoutingConfiguration, missingApplications: [String]) {
         var restored = original
         restored.commands.removeAll()
+        restored.ensureSavedProcessGroup()
         var missing: [String] = []
         for index in restored.clientConnections.indices {
             restored.clientConnections[index].installationVerified = nil
@@ -547,17 +543,23 @@ final class RoutingStore: ObservableObject {
 
     func updateGroup(_ group: RoutingGroup) {
         guard let index = configuration.groups.firstIndex(where: { $0.id == group.id }) else { return }
-        configuration.groups[index] = group
+        var updated = group
+        if updated.id == RoutingConfiguration.savedProcessGroupID {
+            updated.usesIndividualRoutes = true
+            updated.profileID = nil
+        }
+        configuration.groups[index] = updated
         persistAndRegenerate()
     }
 
     func removeGroup(_ group: RoutingGroup) {
+        guard group.id != RoutingConfiguration.savedProcessGroupID else { return }
         configuration.groups.removeAll { $0.id == group.id }
         for index in configuration.applications.indices where configuration.applications[index].groupID == group.id {
             configuration.applications[index].groupID = nil
         }
         for index in configuration.savedProcessRoutes.indices where configuration.savedProcessRoutes[index].groupID == group.id {
-            configuration.savedProcessRoutes[index].groupID = nil
+            configuration.savedProcessRoutes[index].groupID = RoutingConfiguration.savedProcessGroupID
         }
         persistAndRegenerate()
     }
@@ -567,11 +569,14 @@ final class RoutingStore: ObservableObject {
             return ["Группа не найдена"]
         }
         let planned = Self.planApplicationImports(urls, existing: configuration.applications, groupID: groupID)
-        if !planned.applications.isEmpty {
-            configuration.applications.append(contentsOf: planned.applications)
+        let savedPaths = Set(configuration.savedProcessRoutes.map(\.executablePath))
+        let additions = planned.applications.filter { !savedPaths.contains($0.executablePath) }
+        if !additions.isEmpty {
+            configuration.applications.append(contentsOf: additions)
             persistAndRegenerate()
         }
-        return planned.errors
+        return planned.errors + planned.applications.filter { savedPaths.contains($0.executablePath) }
+            .map { "\($0.name): a saved process route already exists" }
     }
 
     static func planApplicationImports(
@@ -632,7 +637,8 @@ final class RoutingStore: ObservableObject {
     }
 
     func saveChildCommandChoice(applicationID: UUID, executablePath: String, route: DefaultRoute) {
-        guard configuration.applications.contains(where: { $0.id == applicationID && $0.askChildCommands }) else { return }
+        guard configuration.applications.contains(where: { $0.id == applicationID && $0.askChildCommands }) ||
+            configuration.savedProcessRoutes.contains(where: { $0.id == applicationID && $0.askChildCommands }) else { return }
         let path = URL(fileURLWithPath: executablePath).standardizedFileURL.path
         guard path.hasPrefix("/"), !path.contains("\n") else { return }
         if let index = configuration.childCommandChoices.firstIndex(where: {
@@ -659,7 +665,8 @@ final class RoutingStore: ObservableObject {
             configuration.savedProcessRoutes[index].route = route
             configuration.savedProcessRoutes[index].enabled = true
         } else {
-            configuration.savedProcessRoutes.append(SavedProcessRoute(executablePath: path, route: route))
+            configuration.savedProcessRoutes.append(SavedProcessRoute(executablePath: path, route: route,
+                                                                       groupID: RoutingConfiguration.savedProcessGroupID))
         }
         persistAndRegenerate()
     }
@@ -669,11 +676,12 @@ final class RoutingStore: ObservableObject {
         guard !ids.isEmpty else { return }
         if remove {
             configuration.savedProcessRoutes.removeAll { ids.contains($0.id) }
+            configuration.childCommandChoices.removeAll { ids.contains($0.applicationID) }
         } else {
             guard groupID == nil || configuration.groups.contains(where: { $0.id == groupID }) else { return }
             for index in configuration.savedProcessRoutes.indices where ids.contains(configuration.savedProcessRoutes[index].id) {
                 if let route { configuration.savedProcessRoutes[index].route = route }
-                else { configuration.savedProcessRoutes[index].groupID = groupID }
+                else { configuration.savedProcessRoutes[index].groupID = groupID ?? RoutingConfiguration.savedProcessGroupID }
             }
         }
         persistAndRegenerate()
@@ -683,6 +691,12 @@ final class RoutingStore: ObservableObject {
         guard let index = configuration.savedProcessRoutes.firstIndex(where: { $0.id == id }),
               !enabled || FileManager.default.isExecutableFile(atPath: configuration.savedProcessRoutes[index].executablePath) else { return }
         configuration.savedProcessRoutes[index].enabled = enabled
+        persistAndRegenerate()
+    }
+
+    func setProcessRouteChildPrompt(_ id: UUID, enabled: Bool) {
+        guard let index = configuration.savedProcessRoutes.firstIndex(where: { $0.id == id }) else { return }
+        configuration.savedProcessRoutes[index].askChildCommands = enabled
         persistAndRegenerate()
     }
 
@@ -714,12 +728,13 @@ final class RoutingStore: ObservableObject {
             configuration.childCommandChoices.removeAll { removableApps.contains($0.applicationID) }
             configuration.redirects.removeAll { $0.applicationID.map(removableApps.contains) == true }
             configuration.savedProcessRoutes.removeAll { processRouteIDs.contains($0.id) }
+            configuration.childCommandChoices.removeAll { processRouteIDs.contains($0.applicationID) }
         } else {
             for index in configuration.applications.indices where applicationIDs.contains(configuration.applications[index].id) {
                 configuration.applications[index].groupID = groupID
             }
             for index in configuration.savedProcessRoutes.indices where processRouteIDs.contains(configuration.savedProcessRoutes[index].id) {
-                configuration.savedProcessRoutes[index].groupID = groupID
+                configuration.savedProcessRoutes[index].groupID = groupID ?? RoutingConfiguration.savedProcessGroupID
             }
         }
         persistAndRegenerate()

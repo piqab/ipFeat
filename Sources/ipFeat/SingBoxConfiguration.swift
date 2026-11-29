@@ -30,7 +30,7 @@ enum SingBoxConfigurationGenerator {
         baseConfiguration.webKitProfileID = nil
         baseConfiguration.webKitProxyEnabled = false
         let base = try build(for: baseConfiguration, localNetworks: localNetworks, ancestorMatching: false).data
-        let prompts: [[String: Any]] = configuration.applications.filter { $0.enabled && $0.askChildCommands }.map { app in
+        var prompts: [[String: Any]] = configuration.applications.filter { $0.enabled && $0.askChildCommands }.map { app in
             let savedPaths = configuration.childCommandChoices
                 .filter { $0.applicationID == app.id }.map(\.executablePath)
             let globalPaths = configuration.commands.filter { $0.enabled && $0.profileID != nil }
@@ -42,6 +42,14 @@ enum SingBoxConfigurationGenerator {
              "application_name": app.name,
              "process_path_regex": processPathPatterns(for: app),
              "exclude_process_paths": Array(Set(savedPaths + globalPaths + configuration.savedProcessRoutes.filter(\.enabled).map(\.executablePath))).sorted()]
+        }
+        for route in configuration.savedProcessRoutes where route.enabled && route.askChildCommands {
+            let savedPaths = configuration.childCommandChoices
+                .filter { $0.applicationID == route.id }.map(\.executablePath)
+            prompts.append(["application_id": route.id.uuidString,
+                            "application_name": URL(fileURLWithPath: route.executablePath).lastPathComponent,
+                            "process_path_regex": processPathPatterns(for: route),
+                            "exclude_process_paths": Array(Set(savedPaths + configuration.savedProcessRoutes.filter(\.enabled).map(\.executablePath))).sorted()])
         }
         let socketPath = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/ipFeat/child-route.sock").path
@@ -59,7 +67,7 @@ enum SingBoxConfigurationGenerator {
         let policy = try JSONSerialization.data(withJSONObject: ["rules": live.liveRules,
                                                                  "prompts": prompts,
                                                                  "socket_path": socketPath,
-                                                                 "ask_unknown_processes": configuration.askUnknownProcesses,
+                                                                 "ask_unknown_processes": true,
                                                                  "prompt_bypass_domains": enabledDomains.filter { !$0.normalizedPattern.hasPrefix("*.") }.map(\.normalizedPattern),
                                                                  "prompt_bypass_domain_suffixes": enabledDomains.filter { $0.normalizedPattern.hasPrefix("*.") }.map { String($0.normalizedPattern.dropFirst()) },
                                                                  "known_process_paths": Array(Set(knownCommandPaths)).sorted(),
@@ -443,7 +451,8 @@ enum SingBoxConfigurationGenerator {
             var localNetworkOnly = false
             var allowPrivateIPv4 = route != .localOnly
             if let groupID = choice.groupID,
-               let group = configuration.groups.first(where: { $0.id == groupID }) {
+               let group = configuration.groups.first(where: { $0.id == groupID }),
+               !group.usesIndividualRoutes {
                 if let profileID = group.profileID,
                    let profile = configuration.profiles.first(where: { $0.id == profileID }) {
                     switch profile.kind {
@@ -557,13 +566,17 @@ enum SingBoxConfigurationGenerator {
         let privateIPv4 = ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12",
                            "192.168.0.0/16", "169.254.0.0/16", "224.0.0.251/32"]
         for choice in configuration.childCommandChoices {
-            guard let app = configuration.applications.first(where: {
+            let app = configuration.applications.first(where: {
                 $0.id == choice.applicationID && $0.enabled && $0.askChildCommands
-            }) else { continue }
+            })
+            let saved = configuration.savedProcessRoutes.first(where: {
+                $0.id == choice.applicationID && $0.enabled && $0.askChildCommands
+            })
+            guard app != nil || saved != nil else { continue }
             let path = URL(fileURLWithPath: choice.executablePath).standardizedFileURL.path
             let condition: [String: Any] = ["process_path": [path],
-                                            "ancestor_process_path_regex": processPathPatterns(for: app)]
-            if app.allowLocalNetwork {
+                                            "ancestor_process_path_regex": app.map(processPathPatterns(for:)) ?? saved.map(processPathPatterns(for:)) ?? []]
+            if app?.allowLocalNetwork == true || saved != nil {
                 for network in localNetworks {
                     rules.append(condition.merging(["ip_cidr": [network.cidr], "action": "route",
                                                     "outbound": network.outboundTag]) { _, new in new })
@@ -605,6 +618,13 @@ enum SingBoxConfigurationGenerator {
         return Array(Set(patterns)).sorted()
     }
 
+    private static func processPathPatterns(for route: SavedProcessRoute) -> [String] {
+        let url = URL(fileURLWithPath: route.executablePath).standardizedFileURL
+        return Array(Set([url.path, url.resolvingSymlinksInPath().path])).sorted().map {
+            "^" + NSRegularExpression.escapedPattern(for: $0) + "$"
+        }
+    }
+
     private static func isPrivateTarget(_ value: String) -> Bool {
         if value == "::1" || value.lowercased().hasPrefix("fc") || value.lowercased().hasPrefix("fd") || value.lowercased().hasPrefix("fe8") { return true }
         let parts = value.split(separator: ".").compactMap { Int($0) }
@@ -615,7 +635,7 @@ enum SingBoxConfigurationGenerator {
     static func effectiveProfileID(for app: RoutedApplication, configuration: RoutingConfiguration) -> UUID? {
         if let groupID = app.groupID,
            let group = configuration.groups.first(where: { $0.id == groupID }) {
-            return group.profileID
+            return group.usesIndividualRoutes ? app.profileID : group.profileID
         }
         return app.profileID
     }

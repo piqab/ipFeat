@@ -113,8 +113,8 @@ struct TrafficStatisticsView: View {
             .padding(20)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .onAppear { statistics.refresh(applications: apps) }
-        .onReceive(timer) { _ in statistics.refresh(applications: store.configuration.applications) }
+        .onAppear { statistics.refreshInBackground(applications: apps) }
+        .onReceive(timer) { _ in statistics.refreshInBackground(applications: store.configuration.applications) }
         .confirmationDialog("Reset traffic counter?", isPresented: Binding(
             get: { resetTarget != nil }, set: { if !$0 { resetTarget = nil } }
         )) {
@@ -232,7 +232,9 @@ struct TrafficStatisticsView: View {
         }
         .controlSize(.small)
         .frame(maxWidth: 230, alignment: .leading)
-        .help(AppLanguage.localized(application.groupID == nil
+        .help(AppLanguage.localized(application.groupID == nil || store.configuration.groups.first(where: {
+            $0.id == application.groupID
+        })?.usesIndividualRoutes == true
             ? "Choose a personal route for this program."
             : "Choosing a personal route moves this program out of its group."))
     }
@@ -240,12 +242,14 @@ struct TrafficStatisticsView: View {
     private func applicationRouteLabel(_ application: RoutedApplication) -> String {
         let group = store.configuration.groups.first(where: { $0.id == application.groupID })
         let title = effectiveRouteName(for: application)
-        return group.map { "\($0.name) · \(title)" } ?? title
+        return group.map { "\($0.displayName) · \(title)" } ?? title
     }
 
     private func setApplicationRoute(_ application: RoutedApplication, profileID: UUID?) {
         guard var updated = store.configuration.applications.first(where: { $0.id == application.id }) else { return }
-        updated.groupID = nil
+        if store.configuration.groups.first(where: { $0.id == updated.groupID })?.usesIndividualRoutes != true {
+            updated.groupID = nil
+        }
         updated.profileID = profileID
         store.updateApplication(updated)
     }

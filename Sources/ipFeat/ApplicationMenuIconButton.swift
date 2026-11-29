@@ -100,7 +100,7 @@ struct ApplicationMenuIconButton: NSViewRepresentable {
                 destinations.addItem(item)
             }
             for (index, group) in groups.enumerated() where group.id != currentGroupID {
-                let item = NSMenuItem(title: group.name, action: #selector(move(_:)), keyEquivalent: "")
+                let item = NSMenuItem(title: group.displayName, action: #selector(move(_:)), keyEquivalent: "")
                 item.tag = index + 1
                 item.target = self
                 item.representedObject = self

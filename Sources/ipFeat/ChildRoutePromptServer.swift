@@ -137,18 +137,26 @@ final class ChildRoutePromptServer {
                 $0.id == id && $0.enabled && $0.askChildCommands
             })
         }
-        guard isUnknown ? store.configuration.askUnknownProcesses : application != nil else {
+        let savedProcess = appID.flatMap { id in
+            store.configuration.savedProcessRoutes.first(where: {
+                $0.id == id && $0.enabled && $0.askChildCommands
+            })
+        }
+        guard isUnknown || application != nil || savedProcess != nil else {
             complete("reject")
             return
         }
+        let parentName = application?.name ?? savedProcess.map {
+            URL(fileURLWithPath: $0.executablePath).lastPathComponent
+        } ?? request.application_name ?? AppLanguage.localized("an application")
         let processName = URL(fileURLWithPath: request.command_path).lastPathComponent
-        let parentName = request.parent_path.map { URL(fileURLWithPath: $0).lastPathComponent }
+        let immediateParentName = request.parent_path.map { URL(fileURLWithPath: $0).lastPathComponent }
         let title = AppLanguage.localized(isUnknown ? "Route for an unlisted process" : "Child command route")
         let detail = isUnknown
             ? String(format: AppLanguage.localized("%@ opened a public IPv4 connection. Save a route for future launches or use it once."), processName)
             : String(format: AppLanguage.localized("%@ opened a public IPv4 connection from %@%@. Choose its route."),
-                     processName, application?.name ?? request.application_name ?? AppLanguage.localized("an application"),
-                     parentName.map { String(format: AppLanguage.localized(" through %@"), $0) } ?? "")
+                     processName, parentName,
+                     immediateParentName.map { String(format: AppLanguage.localized(" through %@"), $0) } ?? "")
         let options = store.outboundTags.map {
             RoutePromptOption(label: store.configuration.outboundDisplayName(for: $0), route: .outbound($0))
         }
@@ -159,7 +167,7 @@ final class ChildRoutePromptServer {
         let id = UUID()
         let panel = RoutePromptPanel(
             title: title, detail: detail, processPath: request.command_path,
-            parentPath: request.parent_path, applicationName: application?.name ?? request.application_name,
+            parentPath: request.parent_path, applicationName: parentName,
             isUnknown: isUnknown, options: options, offset: activePanels.count
         ) { [weak self] decision in
             guard let self else { complete("reject"); return }
