@@ -320,7 +320,7 @@ final class TrafficStatistics: ObservableObject {
         Self.totals(snapshot: state, live: live, applications: applications, period: period, today: today)
     }
 
-    static func totals(snapshot: TrafficSnapshot, live: TrafficDocument?, applications: [RoutedApplication],
+    nonisolated static func totals(snapshot: TrafficSnapshot, live: TrafficDocument?, applications: [RoutedApplication],
                        period: TrafficPeriod, today: String) ->
         (routes: [String: TrafficBytes], applications: [UUID: TrafficBytes]) {
         let entries = snapshot.sources.filter { $0.id != live?.id }.flatMap(\.entries) + (live?.entries ?? [])

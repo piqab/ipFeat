@@ -360,6 +360,19 @@ final class SingBoxConfigurationTests: XCTestCase {
         XCTAssertFalse(legacy.askChildCommands)
     }
 
+    func testSavedProcessPromptMigrationEnablesExistingRoutesOnlyOnce() {
+        var configuration = RoutingConfiguration()
+        configuration.savedProcessRoutes = [SavedProcessRoute(executablePath: "/usr/bin/git",
+                                                               route: .outbound("direct"),
+                                                               askChildCommands: false)]
+        configuration.ensureSavedProcessGroup()
+        XCTAssertTrue(configuration.savedProcessRoutes[0].askChildCommands)
+        XCTAssertTrue(configuration.savedProcessChildPromptsMigrated)
+        configuration.savedProcessRoutes[0].askChildCommands = false
+        configuration.ensureSavedProcessGroup()
+        XCTAssertFalse(configuration.savedProcessRoutes[0].askChildCommands)
+    }
+
     func testManagedRulesComeBeforeMainConfigurationRules() throws {
         let profile = RoutingProfile(name: "VPN", outboundTag: "proxy-de")
         let configuration = RoutingConfiguration(
@@ -370,13 +383,15 @@ final class SingBoxConfigurationTests: XCTestCase {
         let root = try root(for: configuration)
         let route = try XCTUnwrap(root["route"] as? [String: Any])
         let rules = try XCTUnwrap(route["rules"] as? [[String: Any]])
-        XCTAssertEqual(rules.count, 6)
+        XCTAssertEqual(rules.count, 7)
         XCTAssertEqual(rules[2]["inbound"] as? [String], [SingBoxConfigurationGenerator.updaterInboundTag])
         XCTAssertNotNil(rules[3]["process_path_regex"])
         XCTAssertEqual(rules[3]["outbound"] as? String, "proxy-de")
-        XCTAssertEqual(rules[4]["inbound"] as? [String], [SingBoxConfigurationGenerator.managedInboundTag])
-        XCTAssertEqual(rules[4]["outbound"] as? String, "direct")
+        XCTAssertEqual(rules[4]["ip_is_private"] as? Bool, true)
+        XCTAssertEqual(rules[4]["outbound"] as? String, SingBoxConfigurationGenerator.localDirectTag)
+        XCTAssertEqual(rules[5]["inbound"] as? [String], [SingBoxConfigurationGenerator.managedInboundTag])
         XCTAssertEqual(rules[5]["outbound"] as? String, "direct")
+        XCTAssertEqual(rules[6]["outbound"] as? String, "direct")
     }
 
     func testSelectedDefaultRouteCoversUnassignedAppsBeforeImportedRules() throws {
@@ -742,6 +757,58 @@ final class SingBoxConfigurationTests: XCTestCase {
             process.waitUntilExit()
             let output = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
             XCTAssertEqual(process.terminationStatus, 0, output)
+        }
+    }
+
+    func testUnlistedProcessUsesSubnetIndependentPrivateIPv4RouteBeforeDefaultProxy() throws {
+        let lan = try XCTUnwrap(LocalIPv4Network(interface: "en6", address: 0xc0a8_4d64,
+                                                 mask: 0xffff_ff00))
+        let configuration = RoutingConfiguration(mainConfigurationJSON: mainConfiguration,
+                                                 defaultRoute: .outbound("proxy-us"))
+        let live = try SingBoxConfigurationGenerator.liveConfiguration(for: configuration,
+                                                                        localNetworks: [lan])
+        let policy = try XCTUnwrap(JSONSerialization.jsonObject(with: live.policy) as? [String: Any])
+        let rules = try XCTUnwrap(policy["rules"] as? [[String: Any]])
+        XCTAssertTrue(rules.contains { ($0["ip_is_private"] as? Bool) == true &&
+            ($0["ip_version"] as? Int) == 4 &&
+            ($0["outbound"] as? String) == SingBoxConfigurationGenerator.localDirectTag &&
+            $0["process_path"] == nil && $0["ip_cidr"] == nil })
+        XCTAssertFalse(rules.contains { ($0["ip_cidr"] as? [String]) == [lan.cidr] &&
+            $0["process_path"] == nil })
+        let root = try XCTUnwrap(JSONSerialization.jsonObject(with: live.base) as? [String: Any])
+        let route = try XCTUnwrap(root["route"] as? [String: Any])
+        let baseRules = try XCTUnwrap(route["rules"] as? [[String: Any]])
+        let lanIndex = try XCTUnwrap(baseRules.firstIndex { ($0["ip_is_private"] as? Bool) == true &&
+            ($0["ip_version"] as? Int) == 4 &&
+            ($0["outbound"] as? String) == SingBoxConfigurationGenerator.localDirectTag })
+        let proxyIndex = try XCTUnwrap(baseRules.firstIndex { ($0["outbound"] as? String) == "proxy-us" &&
+            $0["ip_cidr"] == nil && ($0["inbound"] as? [String]) == [SingBoxConfigurationGenerator.managedInboundTag] })
+        XCTAssertLessThan(lanIndex, proxyIndex)
+
+        let blocked = RoutingConfiguration(mainConfigurationJSON: mainConfiguration, defaultRoute: .block)
+        let blockedPolicy = try SingBoxConfigurationGenerator.liveConfiguration(for: blocked,
+                                                                                 localNetworks: [lan]).policy
+        let blockedRules = try XCTUnwrap((JSONSerialization.jsonObject(with: blockedPolicy) as? [String: Any])?["rules"] as? [[String: Any]])
+        XCTAssertFalse(blockedRules.contains { ($0["ip_is_private"] as? Bool) == true &&
+            $0["process_path"] == nil })
+        if let binary = ProcessInfo.processInfo.environment["IPFEAT_PATCHED_SING_BOX"] {
+            let baseURL = FileManager.default.temporaryDirectory.appendingPathComponent("ipfeat-private-base-\(UUID()).json")
+            let policyURL = FileManager.default.temporaryDirectory.appendingPathComponent("ipfeat-private-policy-\(UUID()).json")
+            defer {
+                try? FileManager.default.removeItem(at: baseURL)
+                try? FileManager.default.removeItem(at: policyURL)
+            }
+            try live.base.write(to: baseURL)
+            try live.policy.write(to: policyURL)
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: binary)
+            process.arguments = ["check", "-c", baseURL.path, "--ipfeat-policy", policyURL.path]
+            let output = Pipe()
+            process.standardError = output
+            try process.run()
+            process.waitUntilExit()
+            XCTAssertEqual(process.terminationStatus, 0,
+                           String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self))
         }
     }
 

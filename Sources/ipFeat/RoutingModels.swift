@@ -261,6 +261,7 @@ struct RoutingConfiguration: Codable, Equatable, Sendable {
     var commands: [RoutedCommand] = []
     var childCommandChoices: [ChildCommandChoice] = []
     var savedProcessRoutes: [SavedProcessRoute] = []
+    var savedProcessChildPromptsMigrated = false
     var singBoxAlwaysOn = true
     var serviceStartsAtBoot = true
     var globalStartupKillSwitch = true
@@ -276,6 +277,12 @@ struct RoutingConfiguration: Codable, Equatable, Sendable {
     var usesManagedServerConfiguration = true
 
     mutating func ensureSavedProcessGroup() {
+        if !savedProcessChildPromptsMigrated {
+            for index in savedProcessRoutes.indices {
+                savedProcessRoutes[index].askChildCommands = true
+            }
+            savedProcessChildPromptsMigrated = true
+        }
         if !groups.contains(where: { $0.id == Self.savedProcessGroupID }) {
             groups.insert(RoutingGroup(id: Self.savedProcessGroupID, name: "Saved from route prompts",
                                        profileID: nil, color: .purple, usesIndividualRoutes: true), at: 0)
@@ -299,7 +306,8 @@ struct RoutingConfiguration: Codable, Equatable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case profiles, groups, applications, commands, childCommandChoices, savedProcessRoutes, singBoxAlwaysOn, serviceStartsAtBoot
+        case profiles, groups, applications, commands, childCommandChoices, savedProcessRoutes, savedProcessChildPromptsMigrated
+        case singBoxAlwaysOn, serviceStartsAtBoot
         case globalStartupKillSwitch, mainConfigurationJSON, defaultRoute, webKitProfileID, webKitProxyEnabled
         case selfProxySeeded, redirects, domainRules, clientConnections, usesManagedServerConfiguration
     }
@@ -341,6 +349,7 @@ struct RoutingConfiguration: Codable, Equatable, Sendable {
         commands = try values.decodeIfPresent([RoutedCommand].self, forKey: .commands) ?? []
         childCommandChoices = try values.decodeIfPresent([ChildCommandChoice].self, forKey: .childCommandChoices) ?? []
         savedProcessRoutes = try values.decodeIfPresent([SavedProcessRoute].self, forKey: .savedProcessRoutes) ?? []
+        savedProcessChildPromptsMigrated = try values.decodeIfPresent(Bool.self, forKey: .savedProcessChildPromptsMigrated) ?? false
         singBoxAlwaysOn = try values.decodeIfPresent(Bool.self, forKey: .singBoxAlwaysOn) ?? true
         serviceStartsAtBoot = try values.decodeIfPresent(Bool.self, forKey: .serviceStartsAtBoot) ?? true
         globalStartupKillSwitch = try values.decodeIfPresent(Bool.self, forKey: .globalStartupKillSwitch) ?? true

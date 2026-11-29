@@ -242,6 +242,13 @@ enum SingBoxConfigurationGenerator {
         liveRules.append(contentsOf: commandRules)
         liveRules.append(contentsOf: webKitRules)
         liveRules.append(contentsOf: ancestorMatching ? managedRules.map(withAncestorMatching) : managedRules)
+        if case .outbound = selectedDefault {
+            // Unlisted processes have no app-specific LAN rule. Keep their
+            // private IPv4 traffic on the Mac's network without pinning a
+            // physical interface or current subnet.
+            liveRules.append(["ip_version": 4, "ip_is_private": true, "action": "route",
+                              "outbound": localDirectTag])
+        }
         var allRules = liveRules
         allRules.append(contentsOf: infrastructureRules)
         allRules.append(contentsOf: defaultRules)

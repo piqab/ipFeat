@@ -1,6 +1,18 @@
 import AppKit
 import SwiftUI
 
+@MainActor
+private enum RoutingIconCache {
+    static let icons = NSCache<NSString, NSImage>()
+
+    static func icon(for path: String) -> NSImage {
+        if let cached = icons.object(forKey: path as NSString) { return cached }
+        let loaded = NSWorkspace.shared.icon(forFile: path)
+        icons.setObject(loaded, forKey: path as NSString)
+        return loaded
+    }
+}
+
 enum RoutingSettingsSection { case programs, profiles }
 
 private enum GroupEntry: Identifiable {
@@ -38,6 +50,8 @@ struct RoutingSettingsView: View {
     @State private var selectedApplicationIDs: Set<UUID> = []
     @State private var selectedProcessRouteIDs: Set<UUID> = []
     @ObservedObject private var traffic = TrafficStatistics.shared
+    @State private var applicationTraffic: [UUID: TrafficBytes] = [:]
+    @State private var trafficCalculationGeneration = 0
     @State private var isProgramsVisible = false
     @State private var trafficResetApplication: RoutedApplication?
     @State private var trafficResetError: String?
@@ -73,11 +87,18 @@ struct RoutingSettingsView: View {
             if case .programs = section {
                 isProgramsVisible = true
                 traffic.refreshInBackground(applications: store.configuration.applications)
+                refreshApplicationTraffic()
             }
         }
         .onDisappear { isProgramsVisible = false }
         .onReceive(trafficTimer) { _ in
             if isProgramsVisible { traffic.refreshInBackground(applications: store.configuration.applications) }
+        }
+        .onChange(of: traffic.live?.updatedAt) { _ in
+            if isProgramsVisible { refreshApplicationTraffic() }
+        }
+        .onChange(of: store.configuration.applications) { _ in
+            if isProgramsVisible { refreshApplicationTraffic() }
         }
         .confirmationDialog("Reset traffic counter?", isPresented: Binding(
             get: { trafficResetApplication != nil },
@@ -88,6 +109,7 @@ struct RoutingSettingsView: View {
                     do {
                         traffic.refresh(applications: store.configuration.applications)
                         try traffic.resetApplication(application, applications: store.configuration.applications)
+                        refreshApplicationTraffic()
                         trafficResetError = nil
                     } catch { trafficResetError = error.localizedDescription }
                 }
@@ -313,8 +335,6 @@ struct RoutingSettingsView: View {
     }
 
     private var applicationsSection: some View {
-        let applicationTraffic = traffic.totals(applications: store.configuration.applications,
-                                                period: .all, today: TrafficStatistics.todayString()).applications
         return VStack(alignment: .leading, spacing: 8) {
             TextField("Search apps, groups and saved processes", text: $programSearch)
                 .textFieldStyle(.roundedBorder)
@@ -392,6 +412,24 @@ struct RoutingSettingsView: View {
         ungroupedApplications.filter { applicationMatchesSearch($0, query: programSearch) }
     }
 
+    @MainActor
+    private func refreshApplicationTraffic() {
+        trafficCalculationGeneration += 1
+        let generation = trafficCalculationGeneration
+        let snapshot = traffic.state
+        let live = traffic.live
+        let applications = store.configuration.applications
+        let today = TrafficStatistics.todayString()
+        Task {
+            let totals = await Task.detached(priority: .utility) {
+                TrafficStatistics.totals(snapshot: snapshot, live: live, applications: applications,
+                                         period: .all, today: today).applications
+            }.value
+            guard trafficCalculationGeneration == generation else { return }
+            applicationTraffic = totals
+        }
+    }
+
     private func groupCard(_ group: RoutingGroup, applicationTraffic: [UUID: TrafficBytes]) -> some View {
         let query = group.displayName.localizedCaseInsensitiveContains(programSearch) ? "" : programSearch
         let members = store.configuration.applications
@@ -459,11 +497,13 @@ struct RoutingSettingsView: View {
             }
             if !isCollapsed {
                 if members.isEmpty && routes.isEmpty { emptyHint("Добавьте программы в группу.") }
-                ForEach(entries) { entry in
-                    switch entry {
-                    case .application(let application):
-                        applicationEditor(application, traffic: applicationTraffic[application.id] ?? TrafficBytes())
-                    case .process(let route): savedProcessRow(route)
+                LazyVStack(alignment: .leading, spacing: 8) {
+                    ForEach(entries) { entry in
+                        switch entry {
+                        case .application(let application):
+                            applicationEditor(application, traffic: applicationTraffic[application.id] ?? TrafficBytes())
+                        case .process(let route): savedProcessRow(route)
+                        }
                     }
                 }
             }
@@ -615,14 +655,19 @@ struct RoutingSettingsView: View {
     }
 
     private func processIcon(_ route: SavedProcessRoute) -> NSImage {
+        if let cached = RoutingIconCache.icons.object(forKey: route.executablePath as NSString) {
+            return cached
+        }
         var candidate = URL(fileURLWithPath: "/")
         for component in URL(fileURLWithPath: route.executablePath).pathComponents.dropFirst() {
             candidate.appendPathComponent(component)
             if component.lowercased().hasSuffix(".app"), Bundle(url: candidate)?.executableURL != nil {
-                return NSWorkspace.shared.icon(forFile: candidate.path)
+                let icon = RoutingIconCache.icon(for: candidate.path)
+                RoutingIconCache.icons.setObject(icon, forKey: route.executablePath as NSString)
+                return icon
             }
         }
-        return NSWorkspace.shared.icon(forFile: route.executablePath)
+        return RoutingIconCache.icon(for: route.executablePath)
     }
 
     private func chooseProcessRouteReplacement(for route: SavedProcessRoute) {
@@ -696,7 +741,7 @@ struct RoutingSettingsView: View {
         VStack(alignment: .leading, spacing: 7) {
             HStack {
                 selectionButton(application.id, in: $selectedApplicationIDs)
-                Image(nsImage: NSWorkspace.shared.icon(forFile: application.bundlePath))
+                Image(nsImage: RoutingIconCache.icon(for: application.bundlePath))
                     .resizable()
                     .interpolation(.high)
                     .frame(width: 28, height: 28)
