@@ -21,7 +21,8 @@ final class RoutePromptPanel: NSObject, NSWindowDelegate {
     private var finished = false
 
     init(title: String, detail: String, processPath: String, parentPath: String?,
-         applicationName: String?, isUnknown: Bool, options: [RoutePromptOption],
+         applicationName: String?, isUnknown: Bool, isUnattributed: Bool = false,
+         options: [RoutePromptOption],
          offset: Int, onDecision: @escaping (RoutePromptDecision) -> Void) {
         self.onDecision = onDecision
         panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 540, height: 450),
@@ -37,7 +38,7 @@ final class RoutePromptPanel: NSObject, NSWindowDelegate {
         panel.contentView = NSHostingView(rootView: RoutePromptPanelView(
             title: title, detail: detail, processPath: processPath,
             parentPath: parentPath, applicationName: applicationName,
-            isUnknown: isUnknown, options: options,
+            isUnknown: isUnknown, isUnattributed: isUnattributed, options: options,
             onSelected: { [weak self] route, local in self?.finish(.selected(route, allowLocalNetwork: local)) },
             onOnce: { [weak self] route, local in self?.finish(.once(route, allowLocalNetwork: local)) },
             onOrdinary: { [weak self] in self?.finish(.ordinaryPolicy) }
@@ -74,6 +75,7 @@ private struct RoutePromptPanelView: View {
     let parentPath: String?
     let applicationName: String?
     let isUnknown: Bool
+    let isUnattributed: Bool
     let options: [RoutePromptOption]
     let onSelected: (DefaultRoute, Bool) -> Void
     let onOnce: (DefaultRoute, Bool) -> Void
@@ -107,13 +109,15 @@ private struct RoutePromptPanelView: View {
                         Text(options[index].label).tag(index)
                     }
                 }
-                Button {
-                    askAI()
-                } label: {
-                    Image(systemName: "questionmark.circle")
+                if !isUnattributed {
+                    Button {
+                        askAI()
+                    } label: {
+                        Image(systemName: "questionmark.circle")
+                    }
+                    .help("Ask AI what this process may be")
+                    .disabled(isAsking)
                 }
-                .help("Ask AI what this process may be")
-                .disabled(isAsking)
                 if isAsking { ProgressView().controlSize(.small) }
             }
             Toggle("Allow local networks directly", isOn: $allowLocalNetwork)
@@ -136,13 +140,17 @@ private struct RoutePromptPanelView: View {
                     guard options.indices.contains(selectedIndex) else { return }
                     onOnce(options[selectedIndex].route, allowLocalNetwork)
                 }
-                Button("Save route") {
-                    guard options.indices.contains(selectedIndex) else { return }
-                    onSelected(options[selectedIndex].route, allowLocalNetwork)
+                if !isUnattributed {
+                    Button("Save route") {
+                        guard options.indices.contains(selectedIndex) else { return }
+                        onSelected(options[selectedIndex].route, allowLocalNetwork)
+                    }
+                    .keyboardShortcut(.defaultAction)
                 }
-                .keyboardShortcut(.defaultAction)
             }
-            Text("If no route is chosen within 20 seconds, the first connection is blocked. This window stays open; your choice applies to later connections.")
+            Text(AppLanguage.localized(isUnattributed
+                 ? "The process could not be verified. This choice applies only to this connection; no permanent rule can be saved."
+                 : "If no route is chosen within 20 seconds, the first connection is blocked. This window stays open; your choice applies to later connections."))
                 .font(.caption2)
                 .foregroundStyle(.secondary)
         }

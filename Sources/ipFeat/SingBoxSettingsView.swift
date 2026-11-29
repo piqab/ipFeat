@@ -210,15 +210,15 @@ struct SingBoxSettingsView: View {
                     "Работает: \(engine.activeVersion ?? "системная версия \(engine.installedVersion ?? "не найдена")")")
                 .font(.caption)
             HStack {
-                Text(engine.isPatched && engine.activePatchRevision != 9
-                     ? "Patch 1.14.4-9 prompts for every unlisted IPv4 process and selects local interfaces dynamically."
+                Text(engine.isPatched && engine.activePatchRevision != 10
+                     ? "Patch 1.14.4-10 prompts for every unlisted IPv4 process and selects local interfaces dynamically."
                      : engine.isPatched
-                       ? "Patch 1.14.4-9 active · local access and traffic counters are available."
-                       : "Patch 1.14.4-9 adds live rules, IPv4 prompts and dynamic local access.")
+                       ? "Patch 1.14.4-10 active · local access and traffic counters are available."
+                       : "Patch 1.14.4-10 adds live rules, IPv4 prompts and dynamic local access.")
                     .font(.caption)
                 Spacer()
                 if engine.isPatched {
-                    if engine.activePatchRevision != 9 {
+                    if engine.activePatchRevision != 10 {
                         Button("Update patch") { Task { await engine.installPatch(); await service.refresh() } }
                             .disabled(engine.isInstalling)
                     }

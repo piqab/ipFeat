@@ -158,7 +158,7 @@ struct RoutingSettingsView: View {
                         }.buttonStyle(.borderless)
                     }
                 }
-                Text("Rules apply to every program before its normal route. A blocked program stays blocked. More specific domains win. Install patch 1.14.4-9 for process prompts on local IPv4. Only IPv4 connections are routed.")
+                Text("Rules apply to every program before its normal route. A blocked program stays blocked. More specific domains win. Install patch 1.14.4-10 for process prompts on local IPv4. Only IPv4 connections are routed.")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
@@ -222,7 +222,7 @@ struct RoutingSettingsView: View {
                 .foregroundStyle(.secondary)
             Toggle("Ask for a route for unlisted processes", isOn: .constant(true))
                 .disabled(true)
-            Text("At the first IPv4 connection of an unlisted app, command or background process, including local networks. Save route adds a permanent rule; Use once applies only to this launch. Requires patch 1.14.4-9. After 20 seconds without an answer, the connection is blocked; the window stays open for later connections.")
+            Text("At the first IPv4 connection of an unlisted app, command or background process, including local networks. Save route adds a permanent rule; Use once applies only to this launch. Requires patch 1.14.4-10. After 20 seconds without an answer, the connection is blocked; the window stays open for later connections.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }

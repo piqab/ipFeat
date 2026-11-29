@@ -12,6 +12,7 @@ final class ChildRoutePromptServer {
         let application_name: String?
         let command_path: String
         let parent_path: String?
+        let destination: String?
     }
 
     private struct Reply: Encodable {
@@ -133,7 +134,8 @@ final class ChildRoutePromptServer {
     }
 
     private func presentPrompt(_ request: Request, complete: @escaping (String, Bool) -> Void) {
-        guard !request.command_path.isEmpty else { complete("reject", false); return }
+        let isUnattributed = request.kind == "unattributed"
+        guard isUnattributed || !request.command_path.isEmpty else { complete("reject", false); return }
         let isUnknown = request.kind == "unknown"
         let appID = request.application_id.flatMap(UUID.init(uuidString:))
         let application = appID.flatMap { id in
@@ -146,17 +148,21 @@ final class ChildRoutePromptServer {
                 $0.id == id && $0.enabled && $0.askChildCommands
             })
         }
-        guard isUnknown || application != nil || savedProcess != nil else {
+        guard isUnknown || isUnattributed || application != nil || savedProcess != nil else {
             complete("reject", false)
             return
         }
         let parentName = application?.name ?? savedProcess.map {
             URL(fileURLWithPath: $0.executablePath).lastPathComponent
         } ?? request.application_name ?? AppLanguage.localized("an application")
-        let processName = URL(fileURLWithPath: request.command_path).lastPathComponent
+        let processName = isUnattributed ? AppLanguage.localized("Unidentified process")
+            : URL(fileURLWithPath: request.command_path).lastPathComponent
         let immediateParentName = request.parent_path.map { URL(fileURLWithPath: $0).lastPathComponent }
-        let title = AppLanguage.localized(isUnknown ? "Route for an unlisted process" : "Child command route")
-        let detail = isUnknown
+        let title = AppLanguage.localized(isUnattributed ? "Unidentified IPv4 connection"
+                                          : isUnknown ? "Route for an unlisted process" : "Child command route")
+        let detail = isUnattributed
+            ? AppLanguage.localized("macOS did not identify the owning process. Choose a route for this connection only.")
+            : isUnknown
             ? String(format: AppLanguage.localized("%@ opened an IPv4 connection. Choose a route and whether to allow local networks."), processName)
             : String(format: AppLanguage.localized("%@ opened an IPv4 connection from %@%@. Choose its route."),
                      processName, parentName,
@@ -164,14 +170,16 @@ final class ChildRoutePromptServer {
         let options = store.outboundTags.map {
             RoutePromptOption(label: store.configuration.outboundDisplayName(for: $0), route: .outbound($0))
         }
-            + (isUnknown
+            + (isUnknown || isUnattributed
                 ? [RoutePromptOption(label: AppLanguage.localized("Block other traffic"), route: .block)]
                 : [RoutePromptOption(label: AppLanguage.localized("No network"), route: .block)])
         let id = UUID()
         let panel = RoutePromptPanel(
-            title: title, detail: detail, processPath: request.command_path,
+            title: title, detail: detail, processPath: isUnattributed
+                ? (request.destination ?? AppLanguage.localized("Unknown destination")) : request.command_path,
             parentPath: request.parent_path, applicationName: parentName,
-            isUnknown: isUnknown, options: options, offset: activePanels.count
+            isUnknown: isUnknown || isUnattributed, isUnattributed: isUnattributed,
+            options: options, offset: activePanels.count
         ) { [weak self] decision in
             guard let self else { complete("reject", false); return }
             if case .selected(let selected, let allowLocal) = decision {
