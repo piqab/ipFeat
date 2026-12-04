@@ -4,6 +4,35 @@ import XCTest
 final class ServerConfigurationCatalogTests: XCTestCase {
     private let serverTag = "server-one"
 
+    func testRemovesTCPOnlyFromSavedAndGeneratedOutbounds() throws {
+        let vless = #"{"type":"vless","tag":"server-one","network":"tcp","flow":"xtls-rprx-vision"}"#
+        var configuration = RoutingConfiguration()
+        var connection = ClientConnection(name: "Server one", outboundTag: serverTag,
+            serverIPv4: "192.0.2.1", protocolName: "vless", singBoxVersion: "1.14.4")
+        connection.outboundJSON = vless
+        configuration.clientConnections = [connection]
+        configuration.mainConfigurationJSON = """
+            {"outbounds":[\(vless),{"type":"shadowsocks","tag":"udp","network":"udp"}],
+             "route":{"rules":[{"network":"tcp","outbound":"server-one"}]}}
+            """
+
+        let migrated = ServerConfigurationCatalog.removeTCPOnlyOutbounds(from: configuration)
+        XCTAssertEqual(ServerConfigurationCatalog.removeTCPOnlyOutbounds(from: migrated), migrated)
+        let saved = try XCTUnwrap(migrated.clientConnections[0].outboundJSON)
+        let outbound = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(saved.utf8)) as? [String: String])
+        XCTAssertNil(outbound["network"])
+        XCTAssertEqual(outbound["flow"], "xtls-rprx-vision")
+
+        let root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(migrated.mainConfigurationJSON.utf8)) as? [String: Any])
+        let outbounds = try XCTUnwrap(root["outbounds"] as? [[String: String]])
+        XCTAssertEqual(outbounds.first, outbound)
+        XCTAssertEqual(outbounds.last?["network"], "udp")
+        let route = try XCTUnwrap(root["route"] as? [String: [[String: String]]])
+        XCTAssertEqual(route["rules"]?.first?["network"], "tcp")
+        let rebuilt = try ServerConfigurationCatalog.managedJSON(for: migrated)
+        XCTAssertEqual(ServerConfigurationCatalog.configurationAllowingUDP(rebuilt), rebuilt)
+    }
+
     func testCapturesSavedServerOutboundAndRebuildsWithoutLegacyChannels() throws {
         var configuration = RoutingConfiguration()
         configuration.usesManagedServerConfiguration = false

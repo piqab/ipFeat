@@ -21,6 +21,7 @@ struct SingBoxSettingsView: View {
     @ObservedObject var store: RoutingStore
     @StateObject private var engine = EngineManager()
     @StateObject private var service = NetworkServiceManager()
+    @State private var selectedPatchRevision = LocalSingBoxPatch.latestRevision
     @State private var diffCandidate = ""
     @State private var showHistoryDiff = false
     @State private var archiveMode: ArchiveMode?
@@ -40,7 +41,8 @@ struct SingBoxSettingsView: View {
     @State private var pendingInstallations: [PendingServerInstallation] = []
     @State private var pendingToComplete: PendingServerInstallation?
     @State private var showServiceRemovalConfirmation = false
-    @State private var showServiceLog = false
+    @State private var showPFRules = false
+    @StateObject private var diagnosticsWindow = NetworkDiagnosticsWindow()
     @State private var showMigrationDiff = false
     @State private var migrationError: String?
     @State private var migrationReplacementTag = "direct"
@@ -120,11 +122,7 @@ struct SingBoxSettingsView: View {
         .sheet(item: $connectionToInspect) { connection in
             ServerInstallationView(store: store, connection: connection)
         }
-        .sheet(isPresented: $showServiceLog) {
-            ScrollView { Text(service.log).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading).padding() }
-                .frame(width: 780, height: 500)
-        }
+        .sheet(isPresented: $showPFRules) { PFRulesView() }
         .sheet(isPresented: $showMigrationDiff) {
             ConfigurationDiffView(store: store, old: store.configuration.mainConfigurationJSON,
                                   new: diffCandidate, title: "Replace legacy JSON with saved servers",
@@ -160,7 +158,8 @@ struct SingBoxSettingsView: View {
             }
             let state = service.snapshot
             Label(state.networkHealthy ? "Running · ipFeat controls sing-box" :
-                    state.networkInstalled ? "Installed · not fully running" : "Not installed",
+                    state.networkInstalled ? "Installed · not fully running" :
+                    state.pfConfigured ? "Service removed · PF cleanup required" : "Not installed",
                   systemImage: state.networkHealthy ? "checkmark.circle.fill" : "exclamationmark.triangle")
                 .foregroundStyle(state.networkHealthy ? .green : .orange)
             VStack(alignment: .leading, spacing: 2) {
@@ -170,8 +169,13 @@ struct SingBoxSettingsView: View {
                             state.supervisorPID.map { String($0) } ?? AppLanguage.localized("not found")))
                 Text(String(format: AppLanguage.localized("Managed sing-box PID: %@"),
                             state.managedEnginePID.map { String($0) } ?? AppLanguage.localized("not found")))
-                Text(String(format: AppLanguage.localized("utun100: %@"),
-                            AppLanguage.localized(state.tunnelReady ? "ready" : "missing")))
+                Text(String(format: AppLanguage.localized("TUN: %@"),
+                            state.tunnelInterface.map { "\($0) · \(AppLanguage.localized("ready"))" }
+                                ?? AppLanguage.localized("missing")))
+                HStack {
+                    Text("Persistent PF rules: \(state.pfConfigured ? "present" : "absent")")
+                    Button("Правила PF…") { showPFRules = true }
+                }
             }
             .font(.caption)
             .foregroundStyle(.secondary)
@@ -183,17 +187,28 @@ struct SingBoxSettingsView: View {
                 ForEach(state.externalEngines, id: \.self) { Text($0).font(.caption.monospaced()).textSelection(.enabled) }
             }
             HStack {
-                Button(state.networkInstalled ? "Reinstall services" : "Install services") { Task { await service.install() } }
-                    .disabled(service.busy || !state.externalEngines.isEmpty)
+                Button(state.networkInstalled ? "Reinstall services" : "Install services") {
+                    Task {
+                        guard store.regenerateConfiguration() else { return }
+                        await service.install(patchRevision: selectedPatchRevision)
+                        engine.refreshLocalState()
+                    }
+                }
+                .disabled(service.busy || engine.isInstalling || !state.externalEngines.isEmpty)
                 Button("Restart network service") { Task { await service.restart() } }
                     .disabled(service.busy || !state.networkLoaded)
                 Button("Remove services", role: .destructive) { showServiceRemovalConfirmation = true }
-                    .disabled(service.busy || (!state.networkInstalled && !state.updaterInstalled))
-                Button("Network log") { Task { await service.loadLog(); showServiceLog = true } }
+                    .disabled(service.busy || (!state.networkInstalled && !state.updaterInstalled && !state.pfConfigured))
+                Button("Открыть диагностику") { diagnosticsWindow.show(store: store, service: service) }
             }
             if service.busy { ProgressView("Updating service…") }
             if !service.message.isEmpty { Text(service.message).font(.caption).textSelection(.enabled) }
             Text(LocalizedStringKey(store.validationMessage)).font(.caption).foregroundStyle(.secondary)
+            if let diagnostic = store.networkDiagnostic {
+                Button("Последняя ошибка сети") { diagnosticsWindow.show(store: store, service: service) }
+                    .font(.caption)
+                Text(diagnostic).font(.caption).foregroundStyle(.orange).textSelection(.enabled)
+            }
         }
     }
 
@@ -206,29 +221,64 @@ struct SingBoxSettingsView: View {
                 Button("Вернуть предыдущую") { Task { await engine.rollback(); await service.refresh() } }
                     .disabled(!engine.canRollback || engine.isInstalling)
             }
-            Text(engine.isPatched ? "Работает: sing-box 1.14.4 · патч ipFeat 1.14.4-\(engine.activePatchRevision ?? 0)" :
-                    "Работает: \(engine.activeVersion ?? "системная версия \(engine.installedVersion ?? "не найдена")")")
-                .font(.caption)
+            if let revision = engine.activePatchRevision {
+                Text("Установленный патч: 1.14.4-\(revision)").font(.caption)
+            } else if let version = engine.activeVersion ?? engine.installedVersion {
+                Text("sing-box \(version)").font(.caption)
+            }
             HStack {
-                Text(engine.isPatched && engine.activePatchRevision != 8
-                     ? "Patch 1.14.4-8 adds persistent traffic counters and keeps route prompts open."
-                     : engine.isPatched
-                       ? "Patch 1.14.4-8 active · traffic is counted even when this window is closed."
-                       : "Patch 1.14.4-8 adds live rules, route prompts and traffic counters.")
-                    .font(.caption)
-                Spacer()
-                if engine.isPatched {
-                    if engine.activePatchRevision != 8 {
-                        Button("Update patch") { Task { await engine.installPatch(); await service.refresh() } }
-                            .disabled(engine.isInstalling)
+                Picker("Патч ipFeat", selection: $selectedPatchRevision) {
+                    ForEach(Array(LocalSingBoxPatch.availableRevisions.reversed()), id: \.self) { revision in
+                        Text("1.14.4-\(revision)").tag(revision)
                     }
+                }
+                .frame(maxWidth: 240)
+                .disabled(engine.isInstalling || service.busy)
+                Button("Применить патч") {
+                    Task {
+                        guard store.regenerateConfiguration() else { return }
+                        await engine.installPatch(revision: selectedPatchRevision)
+                        await service.refresh()
+                    }
+                }
+                .disabled(engine.isInstalling || service.busy || !service.snapshot.externalEngines.isEmpty ||
+                          (service.snapshot.networkHealthy && engine.activePatchRevision == selectedPatchRevision &&
+                           LocalSingBoxPatch.isNamedPatch(selectedPatchRevision)))
+                if engine.isPatched {
                     Button("Вернуть официальный") { Task { await engine.removePatch(); await service.refresh() } }
-                        .disabled(engine.isInstalling)
-                } else {
-                    Button("Установить патч") { Task { await engine.installPatch(); await service.refresh() } }
-                        .disabled(engine.isInstalling)
+                        .disabled(engine.isInstalling || service.busy)
                 }
             }
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Функции патча").font(.subheadline.weight(.semibold))
+                Toggle("Запрашивать маршрут для незарегистрированных процессов", isOn: Binding(
+                    get: { store.configuration.askUnknownProcesses },
+                    set: { store.setAskUnknownProcesses($0) }
+                ))
+                .disabled((engine.activePatchRevision ?? 0) < 7)
+                if (engine.activePatchRevision ?? LocalSingBoxPatch.latestRevision) < 20 {
+                    Toggle("Запрашивать маршрут для локальных IPv4-подключений", isOn: Binding(
+                        get: { store.configuration.promptLocalIPv4Connections },
+                        set: { store.setPromptLocalIPv4Connections($0) }
+                    ))
+                    .disabled((engine.activePatchRevision ?? 0) < 11)
+                }
+                Toggle("Контролировать соединения без определённого процесса", isOn: Binding(
+                    get: { store.configuration.controlUnattributedConnections },
+                    set: { store.setControlUnattributedConnections($0) }
+                ))
+                .disabled((engine.activePatchRevision ?? 0) < 11)
+                Toggle("Показывать для каждого соединения", isOn: Binding(
+                    get: { store.configuration.promptEveryConnection },
+                    set: { store.setPromptEveryConnection($0) }
+                ))
+                .disabled((engine.activePatchRevision ?? 0) < 13)
+                Text("Settings take effect immediately. Per-connection prompts apply to public destinations. Patch 23 also supports local prompts for child commands.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .toggleStyle(.checkbox)
+            .disabled(engine.isInstalling || service.busy)
             if engine.activeVersion == nil {
                 Text("При первой установке выберите выпуск. macOS запросит пароль администратора для системной службы.")
                     .font(.caption).foregroundStyle(.secondary)
@@ -516,6 +566,9 @@ struct SingBoxSettingsView: View {
                             pendingBackup.routing.applications.count,
                             pendingBackup.routing.savedProcessRoutes.count,
                             pendingBackup.routing.clientConnections.count))
+                    .font(.caption)
+                Text(String(format: AppLanguage.localized("Saved IP routes: %ld"),
+                            pendingBackup.routing.savedIPRoutes.count))
                     .font(.caption)
                 Text(String(format: AppLanguage.localized("Pending VPS installations: %ld"),
                             pendingBackup.pendingServerInstallations?.count ?? 0))

@@ -7,7 +7,9 @@ struct NetworkServiceSnapshot: Sendable {
     var managedEnginePID: Int?
     var updaterInstalled = false
     var updaterLoaded = false
+    var pfConfigured = false
     var tunnelReady = false
+    var tunnelInterface: String?
     var configurationPath: String?
     var externalEngines: [String] = []
 
@@ -19,13 +21,15 @@ final class NetworkServiceManager: ObservableObject {
     @Published private(set) var snapshot = NetworkServiceSnapshot()
     @Published private(set) var busy = false
     @Published private(set) var message = ""
-    @Published private(set) var log = ""
 
     func refresh() async {
         snapshot = await Task.detached(priority: .utility) { Self.inspect() }.value
     }
 
-    func install() async { await operate(script: "install-network-service.sh") }
+    func install(patchRevision: Int) async {
+        guard LocalSingBoxPatch.availableRevisions.contains(patchRevision) else { return }
+        await operate(script: "install-network-service.sh", arguments: ["--patch", String(patchRevision)])
+    }
     func remove() async { await operate(script: "uninstall-network-service.sh") }
 
     func restart() async {
@@ -39,14 +43,24 @@ final class NetworkServiceManager: ObservableObject {
         busy = false
     }
 
-    func loadLog() async {
-        log = await Task.detached(priority: .utility) {
-            let result = Self.run("/usr/bin/tail", ["-n", "120", "/Library/Logs/ipFeat/network.log"])
-            return result.output
+    nonisolated static func readLoadedPFRules() async -> (success: Bool, output: String) {
+        await Task.detached(priority: .userInitiated) {
+            let command = [
+                "set -e",
+                "/bin/echo '--- PF status ---'",
+                "/sbin/pfctl -s info",
+                "/bin/echo '--- Main filter rules ---'",
+                "/sbin/pfctl -s rules",
+                "/bin/echo '--- ipFeat anchor: rules and counters ---'",
+                "/sbin/pfctl -a com.ipfeat -vvsr 2>&1 || /bin/echo 'ipFeat anchor unavailable'",
+                "/bin/echo '--- Legacy IP Informer anchor: rules and counters ---'",
+                "/sbin/pfctl -a com.ipinformer -vvsr 2>&1 || /bin/echo 'Legacy anchor unavailable'"
+            ].joined(separator: "; ")
+            return Self.runPrivileged(command)
         }.value
     }
 
-    private func operate(script: String) async {
+    private func operate(script: String, arguments: [String] = []) async {
         guard !busy else { return }
         guard let path = Bundle.main.resourceURL?.appendingPathComponent("scripts/\(script)").path,
               FileManager.default.isExecutableFile(atPath: path) else {
@@ -55,7 +69,8 @@ final class NetworkServiceManager: ObservableObject {
         }
         busy = true
         let result = await Task.detached(priority: .userInitiated) {
-            Self.runPrivileged("/bin/zsh \(Self.shellQuote(path))")
+            let command = ([path] + arguments).map(Self.shellQuote).joined(separator: " ")
+            return Self.runPrivileged("/bin/zsh \(command)")
         }.value
         message = result.output.isEmpty ? (result.success ? "Service operation completed" : "Service operation failed") : result.output
         await refresh()
@@ -68,6 +83,7 @@ final class NetworkServiceManager: ObservableObject {
         let updaterPlist = "/Library/LaunchDaemons/com.ipfeat.updater.plist"
         result.networkInstalled = FileManager.default.fileExists(atPath: networkPlist)
         result.updaterInstalled = FileManager.default.fileExists(atPath: updaterPlist)
+        result.pfConfigured = hasPersistentPFRules()
         var managedBinaryPath: String?
         if let data = try? Data(contentsOf: URL(fileURLWithPath: networkPlist)),
            let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
@@ -79,7 +95,8 @@ final class NetworkServiceManager: ObservableObject {
         result.networkLoaded = network.success
         result.supervisorPID = launchdPID(network.output)
         result.updaterLoaded = run("/bin/launchctl", ["print", "system/com.ipfeat.updater"]).success
-        result.tunnelReady = run("/sbin/ifconfig", ["utun100"]).success
+        result.tunnelInterface = managedTunnelInterface()
+        result.tunnelReady = result.tunnelInterface != nil
 
         if let supervisorPID = result.supervisorPID, let managedBinaryPath {
             let children = run("/usr/bin/pgrep", ["-P", String(supervisorPID)])
@@ -104,6 +121,19 @@ final class NetworkServiceManager: ObservableObject {
         return result
     }
 
+    private nonisolated static func hasPersistentPFRules() -> Bool {
+        let anchorPaths = ["/etc/pf.anchors/com.ipfeat", "/etc/pf.anchors/com.ipinformer"]
+        if anchorPaths.contains(where: FileManager.default.fileExists(atPath:)) { return true }
+        guard let main = try? String(contentsOfFile: "/etc/pf.conf", encoding: .utf8) else { return false }
+        return main.split(separator: "\n").contains { line in
+            let normalized = line.trimmingCharacters(in: .whitespaces)
+            return normalized == "anchor \"com.ipfeat\""
+                || normalized == "load anchor \"com.ipfeat\" from \"/etc/pf.anchors/com.ipfeat\""
+                || normalized == "anchor \"com.ipinformer\""
+                || normalized == "load anchor \"com.ipinformer\" from \"/etc/pf.anchors/com.ipinformer\""
+        }
+    }
+
     private nonisolated static func processDetails(_ output: String) -> (parent: Int, command: String)? {
         let words = output.trimmingCharacters(in: .whitespacesAndNewlines)
             .split(maxSplits: 1, whereSeparator: \.isWhitespace)
@@ -111,8 +141,23 @@ final class NetworkServiceManager: ObservableObject {
         return (parent, String(words[1]))
     }
 
+    private nonisolated static func managedTunnelInterface() -> String? {
+        let statePath = "/Library/Application Support/ipFeat/tun-interface"
+        guard let name = try? String(contentsOfFile: statePath, encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              name.range(of: #"^utun[0-9]+$"#, options: .regularExpression) != nil else { return nil }
+        let details = run("/sbin/ifconfig", [name])
+        guard details.success,
+              details.output.range(of: #"(?m)^\s*inet 172\.19\.0\.1\s"#,
+                                   options: .regularExpression) != nil else { return nil }
+        return name
+    }
+
     nonisolated static func isManagedEngineCommand(_ command: String, expectedPath: String) -> Bool {
-        command == expectedPath + " run" || command.hasPrefix(expectedPath + " run ")
+        let resolved = URL(fileURLWithPath: expectedPath).resolvingSymlinksInPath().path
+        return [expectedPath, resolved].contains { path in
+            command == path + " run" || command.hasPrefix(path + " run ")
+        }
     }
 
     private nonisolated static func launchdPID(_ output: String) -> Int? {

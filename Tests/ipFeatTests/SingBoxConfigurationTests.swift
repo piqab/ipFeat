@@ -3,6 +3,54 @@ import XCTest
 @testable import ipFeat
 
 final class SingBoxConfigurationTests: XCTestCase {
+    func testChangingDefaultOutboundPreservesConfiguredDNS() throws {
+        for tag in ["direct", "proxy-us"] {
+            let configuration = RoutingConfiguration(mainConfigurationJSON: mainConfiguration, defaultRoute: .outbound(tag))
+            let live = try SingBoxConfigurationGenerator.liveConfiguration(for: configuration)
+            let base = try XCTUnwrap(JSONSerialization.jsonObject(with: live.base) as? [String: Any])
+            let dns = try XCTUnwrap(base["dns"] as? [String: Any])
+            let servers = try XCTUnwrap(dns["servers"] as? [[String: Any]])
+            XCTAssertEqual(servers.count, 1)
+            XCTAssertEqual(servers.first?["tag"] as? String, "dns-default")
+            XCTAssertEqual(servers.first?["type"] as? String, "local")
+            XCTAssertNil(servers.first?["detour"])
+            XCTAssertEqual(dns["final"] as? String, "dns-default")
+            let route = try XCTUnwrap(base["route"] as? [String: Any])
+            XCTAssertEqual(route["final"] as? String, tag)
+            XCTAssertEqual(route["default_domain_resolver"] as? String, "dns-default")
+        }
+    }
+
+    func testRestrictedDefaultRejectsTunDNS() throws {
+        for route in [DefaultRoute.block, .localOnly] {
+            let configuration = RoutingConfiguration(mainConfigurationJSON: mainConfiguration, defaultRoute: route)
+            let live = try SingBoxConfigurationGenerator.liveConfiguration(for: configuration)
+            let base = try XCTUnwrap(JSONSerialization.jsonObject(with: live.base) as? [String: Any])
+            let dns = try XCTUnwrap(base["dns"] as? [String: Any])
+            let rules = try XCTUnwrap(dns["rules"] as? [[String: Any]])
+            XCTAssertEqual(rules.first?["inbound"] as? [String], ["ipfeat-tun"])
+            XCTAssertEqual(rules.first?["action"] as? String, "reject")
+        }
+    }
+
+    @MainActor
+    func testPromptChoiceOverridesFormerGroupAndEnablesLocalAccess() throws {
+        let groupProfile = RoutingProfile(name: "Group", outboundTag: "proxy-de")
+        let group = RoutingGroup(name: "Shared", profileID: groupProfile.id)
+        let path = "/usr/bin/curl"
+        var configuration = RoutingConfiguration(profiles: [groupProfile], groups: [group], mainConfigurationJSON: mainConfiguration)
+        configuration.ensureSavedProcessGroup()
+        configuration.savedProcessRoutes = [SavedProcessRoute(executablePath: path, route: .outbound("proxy-de"), groupID: group.id, allowLocalNetwork: false)]
+        XCTAssertTrue(RoutingStore.updateExistingPromptProcess(in: &configuration, path: path, route: .outbound("proxy-us"), allowLocalNetwork: true))
+        let policy = try SingBoxConfigurationGenerator.liveConfiguration(for: configuration).policy
+        let document = try XCTUnwrap(JSONSerialization.jsonObject(with: policy) as? [String: Any])
+        let rules = try XCTUnwrap(document["rules"] as? [[String: Any]])
+        let matching = rules.filter { ($0["process_path"] as? [String])?.contains(path) == true }
+        XCTAssertTrue(matching.contains { ($0["ip_cidr"] as? [String])?.contains("192.168.0.0/16") == true && ($0["outbound"] as? String) == SingBoxConfigurationGenerator.localDirectTag })
+        XCTAssertTrue(matching.contains { $0["ip_cidr"] == nil && ($0["outbound"] as? String) == "proxy-us" })
+        XCTAssertFalse(matching.contains { ($0["outbound"] as? String) == "proxy-de" })
+    }
+
     func testRouteChoiceShowsProfileNameWhileKeepingOutboundTag() {
         let profile = RoutingProfile(name: "Private route", outboundTag: "server-123")
         let configuration = RoutingConfiguration(profiles: [profile])
@@ -67,8 +115,7 @@ final class SingBoxConfigurationTests: XCTestCase {
     }
 
     func testDisabledSavedPromptRouteDoesNotSuppressPrompt() throws {
-        var configuration = RoutingConfiguration(mainConfigurationJSON: mainConfiguration,
-                                                 askUnknownProcesses: true)
+        var configuration = RoutingConfiguration(mainConfigurationJSON: mainConfiguration)
         configuration.savedProcessRoutes = [SavedProcessRoute(
             executablePath: "/usr/bin/curl", route: .outbound("proxy-us"), enabled: false
         )]
@@ -79,6 +126,81 @@ final class SingBoxConfigurationTests: XCTestCase {
         XCTAssertFalse(rules.contains { ($0["process_path"] as? [String])?.contains("/usr/bin/curl") == true })
     }
 
+    func testSavedIPRoutesFollowGroupAndDefaultProfiles() throws {
+        let proxy = RoutingProfile(name: "Proxy", outboundTag: "proxy-de")
+        let group = RoutingGroup(id: UUID(), name: "Common", profileID: proxy.id)
+        var configuration = RoutingConfiguration(profiles: [proxy, .block], groups: [group],
+                                                  mainConfigurationJSON: mainConfiguration,
+                                                  defaultRoute: .outbound("proxy-us"))
+        configuration.savedIPRoutes = [
+            SavedIPRoute(address: "192.0.2.11", groupID: group.id, profileID: RoutingProfile.block.id),
+            SavedIPRoute(address: "192.0.2.12"),
+            SavedIPRoute(address: "192.0.2.13", profileID: RoutingProfile.block.id),
+            SavedIPRoute(address: "192.0.2.14", enabled: false)
+        ]
+        configuration.ensureSavedProcessGroup()
+        let policy = try SingBoxConfigurationGenerator.liveConfiguration(for: configuration).policy
+        let document = try XCTUnwrap(JSONSerialization.jsonObject(with: policy) as? [String: Any])
+        XCTAssertEqual(document["unattributed_ip_routes"] as? [String: String],
+                       ["192.0.2.11": "reject", "192.0.2.13": "reject"])
+    }
+
+    func testChildScopesDescribeSharedAndParentRoutesSeparately() throws {
+        var personal = application(name: "iTerm", profileID: nil)
+        personal.askChildCommands = true
+        let shared = application(name: "Qwen", profileID: nil)
+        var configuration = RoutingConfiguration(applications: [personal, shared], mainConfigurationJSON: mainConfiguration)
+        configuration.savedProcessRoutes = [SavedProcessRoute(executablePath: "/usr/bin/curl", route: .outbound("proxy-us"))]
+        configuration.childCommandChoices = [ChildCommandChoice(applicationID: personal.id,
+                                                                executablePath: "/usr/bin/ssh", route: .block)]
+        let live = try SingBoxConfigurationGenerator.liveConfiguration(for: configuration)
+        let document = try XCTUnwrap(JSONSerialization.jsonObject(with: live.policy) as? [String: Any])
+        let parents = try XCTUnwrap(document["child_scope_parents"] as? [[String: Any]])
+        let personalParent = try XCTUnwrap(parents.first { $0["application_id"] as? String == personal.id.uuidString })
+        let sharedParent = try XCTUnwrap(parents.first { $0["application_id"] as? String == shared.id.uuidString })
+        XCTAssertEqual(personalParent["use_shared_routes"] as? Bool, false)
+        XCTAssertEqual(sharedParent["use_shared_routes"] as? Bool, true)
+        XCTAssertEqual(personalParent["saved_child_paths"] as? [String], ["/usr/bin/ssh"])
+        XCTAssertEqual(document["shared_child_paths"] as? [String], ["/usr/bin/curl"])
+        let rules = try XCTUnwrap(document["rules"] as? [[String: Any]])
+        let sharedIndexes = try XCTUnwrap(document["shared_process_rules"] as? [Int])
+        XCTAssertTrue(sharedIndexes.contains { (rules[$0]["process_path"] as? [String])?.contains("/usr/bin/curl") == true })
+        let owner = try XCTUnwrap((document["child_rule_parents"] as? [String: String])?["0"])
+        XCTAssertEqual(owner, personal.id.uuidString)
+        XCTAssertEqual(rules[0]["action"] as? String, "reject")
+    }
+
+    func testIPAndApplicationPriorityBlocksAndRoutes() throws {
+        let personal = RoutingProfile(name: "Personal", outboundTag: "proxy-us")
+        let inherited = RoutingProfile(name: "Inherited", outboundTag: "proxy-de")
+        let group = RoutingGroup(name: "Shared", profileID: inherited.id)
+        let blocked = application(name: "Blocked", groupID: group.id, profileID: RoutingProfile.block.id)
+        let browser = application(name: "Browser", groupID: group.id, profileID: personal.id)
+        let mail = application(name: "Mail", groupID: group.id, profileID: nil)
+        var config = RoutingConfiguration(profiles: [personal, inherited, .block], groups: [group],
+                                          applications: [blocked, browser, mail], mainConfigurationJSON: mainConfiguration)
+        config.savedIPRoutes = [
+            SavedIPRoute(address: "192.0.2.1", groupID: group.id, profileID: RoutingProfile.block.id),
+            SavedIPRoute(address: "192.0.2.2", groupID: group.id, profileID: personal.id),
+            SavedIPRoute(address: "192.0.2.3", groupID: group.id)
+        ]
+        let policy = try SingBoxConfigurationGenerator.liveConfiguration(for: config).policy
+        let document = try XCTUnwrap(JSONSerialization.jsonObject(with: policy) as? [String: Any])
+        XCTAssertEqual(document["priority_block_count"] as? Int, 2)
+        let rules = try XCTUnwrap((root(for: config)["route"] as? [String: Any])?["rules"] as? [[String: Any]])
+        XCTAssertEqual(rules[0]["ip_cidr"] as? [String], ["192.0.2.1/32"])
+        XCTAssertEqual(rules[0]["action"] as? String, "reject")
+        XCTAssertTrue(matches(blocked.executablePath, rule: rules[1]))
+        XCTAssertEqual(rules[1]["action"] as? String, "reject")
+        let personalIP = try XCTUnwrap(rules.firstIndex { ($0["ip_cidr"] as? [String]) == ["192.0.2.2/32"] })
+        let personalApp = try XCTUnwrap(rules.firstIndex { matches(browser.executablePath, rule: $0) && $0["ip_cidr"] == nil })
+        let groupIP = try XCTUnwrap(rules.firstIndex { ($0["ip_cidr"] as? [String]) == ["192.0.2.3/32"] })
+        let groupApp = try XCTUnwrap(rules.firstIndex { matches(mail.executablePath, rule: $0) && $0["ip_cidr"] == nil })
+        XCTAssertLessThan(personalIP, personalApp)
+        XCTAssertLessThan(personalApp, groupIP)
+        XCTAssertLessThan(groupIP, groupApp)
+    }
+
     func testLivePolicyChangesWithoutChangingBaseConfiguration() throws {
         let profile = RoutingProfile(name: "Proxy", outboundTag: "proxy-de")
         var app = application(name: "iTerm", profileID: profile.id)
@@ -86,7 +208,6 @@ final class SingBoxConfigurationTests: XCTestCase {
         let before = RoutingConfiguration(profiles: [profile], mainConfigurationJSON: mainConfiguration)
         var after = before
         after.applications = [app]
-        after.askUnknownProcesses = true
         after.childCommandChoices = [ChildCommandChoice(applicationID: app.id,
                                                         executablePath: "/usr/bin/ssh",
                                                         route: .outbound("proxy-us"))]
@@ -105,7 +226,20 @@ final class SingBoxConfigurationTests: XCTestCase {
         let prompts = try XCTUnwrap(policy["prompts"] as? [[String: Any]])
         XCTAssertEqual(prompts.count, 1)
         XCTAssertEqual(prompts[0]["exclude_process_paths"] as? [String], ["/usr/bin/ssh"])
-        XCTAssertEqual(policy["ask_unknown_processes"] as? Bool, true)
+        XCTAssertEqual(prompts[0]["saved_child_paths"] as? [String], ["/usr/bin/ssh"])
+        XCTAssertEqual(policy["prompt_local_children"] as? Bool, true)
+        let promptPatterns = try XCTUnwrap(prompts[0]["process_path_regex"] as? [String])
+        let knownPatterns = try XCTUnwrap(policy["known_process_path_regex"] as? [String])
+        let bundledChild = app.bundlePath + "/Contents/Resources/runtime/node/bin/node"
+        XCTAssertTrue(promptPatterns.contains { app.executablePath.range(of: $0, options: .regularExpression) != nil })
+        XCTAssertFalse(promptPatterns.contains { bundledChild.range(of: $0, options: .regularExpression) != nil })
+        XCTAssertTrue(knownPatterns.contains { bundledChild.range(of: $0, options: .regularExpression) != nil })
+        XCTAssertEqual(policy["ask_unknown_processes"] as? Bool, false)
+        XCTAssertEqual(policy["prompt_local_connections"] as? Bool, false)
+        XCTAssertEqual(policy["control_unattributed_connections"] as? Bool, false)
+        XCTAssertEqual(policy["prompt_every_connection"] as? Bool, false)
+        XCTAssertEqual(policy["initial_prompt_required"] as? Bool, true)
+        XCTAssertEqual(policy["local_outbound"] as? String, SingBoxConfigurationGenerator.localDirectTag)
         XCTAssertFalse((policy["known_process_path_regex"] as? [String] ?? []).isEmpty)
 
         if let binary = ProcessInfo.processInfo.environment["IPFEAT_PATCHED_SING_BOX"] {
@@ -127,6 +261,38 @@ final class SingBoxConfigurationTests: XCTestCase {
             XCTAssertEqual(process.terminationStatus, 0,
                            String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self))
         }
+    }
+
+    func testPatchCompatibilityOptionsOnlyChangeLivePolicy() throws {
+        let before = RoutingConfiguration(mainConfigurationJSON: mainConfiguration)
+        var after = before
+        after.promptLocalIPv4Connections = true
+        after.controlUnattributedConnections = true
+        after.promptEveryConnection = true
+        after.interceptionPromptConfigured = true
+        after.dynamicLocalRouting = false
+
+        let original = try SingBoxConfigurationGenerator.liveConfiguration(for: before)
+        let changed = try SingBoxConfigurationGenerator.liveConfiguration(for: after)
+        XCTAssertEqual(original.base, changed.base, "Compatibility toggles must not restart the TUN")
+
+        let policy = try XCTUnwrap(JSONSerialization.jsonObject(with: changed.policy) as? [String: Any])
+        XCTAssertEqual(policy["prompt_local_connections"] as? Bool, true)
+        XCTAssertEqual(policy["control_unattributed_connections"] as? Bool, true)
+        XCTAssertEqual(policy["prompt_every_connection"] as? Bool, true)
+        XCTAssertEqual(policy["initial_prompt_required"] as? Bool, false)
+        XCTAssertEqual(policy["local_outbound"] as? String, SingBoxConfigurationGenerator.localDirectTag)
+
+        let root = try XCTUnwrap(JSONSerialization.jsonObject(with: changed.base) as? [String: Any])
+        let outbounds = try XCTUnwrap(root["outbounds"] as? [[String: Any]])
+        XCTAssertNotNil(outbounds.first { ($0["tag"] as? String) == SingBoxConfigurationGenerator.localDirectTag })
+
+        let restored = try JSONDecoder().decode(RoutingConfiguration.self, from: JSONEncoder().encode(after))
+        XCTAssertTrue(restored.promptLocalIPv4Connections)
+        XCTAssertTrue(restored.controlUnattributedConnections)
+        XCTAssertTrue(restored.promptEveryConnection)
+        XCTAssertTrue(restored.interceptionPromptConfigured)
+        XCTAssertFalse(restored.dynamicLocalRouting)
     }
 
     func testExplicitGlobalCommandSkipsChildPrompt() throws {
@@ -182,15 +348,13 @@ final class SingBoxConfigurationTests: XCTestCase {
         }
     }
 
-    func testCommandWithDefaultRouteOnlyOverridesLocalDestinations() throws {
+    func testUnassignedCommandInheritsDefaultForAllDestinations() throws {
         let command = RoutedCommand(name: "ssh", executablePath: "/usr/bin/ssh")
         let config = RoutingConfiguration(commands: [command], mainConfigurationJSON: mainConfiguration,
                                           defaultRoute: .outbound("proxy-us"))
         let rules = try XCTUnwrap((root(for: config)["route"] as? [String: Any])?["rules"] as? [[String: Any]])
         let commandRules = rules.filter { ($0["process_path"] as? [String])?.contains("/usr/bin/ssh") == true }
-        XCTAssertEqual(commandRules.count, 1)
-        XCTAssertNotNil(commandRules.first?["ip_cidr"])
-        XCTAssertEqual(commandRules.first?["outbound"] as? String, SingBoxConfigurationGenerator.localDirectTag)
+        XCTAssertTrue(commandRules.isEmpty)
         XCTAssertTrue(rules.contains {
             ($0["inbound"] as? [String]) == [SingBoxConfigurationGenerator.managedInboundTag]
                 && ($0["outbound"] as? String) == "proxy-us"
@@ -202,7 +366,7 @@ final class SingBoxConfigurationTests: XCTestCase {
         XCTAssertFalse(disabledRules.contains { $0["process_path"] != nil })
     }
 
-    func testGroupOverridesSavedPersonalProfileUntilAppLeavesGroup() throws {
+    func testPersonalProfileOverridesGroupProfile() throws {
         let groupProfile = RoutingProfile(name: "Group", outboundTag: "proxy-de")
         let appProfile = RoutingProfile(name: "App", outboundTag: "proxy-us")
         let group = RoutingGroup(id: UUID(), name: "Work", profileID: groupProfile.id)
@@ -215,13 +379,13 @@ final class SingBoxConfigurationTests: XCTestCase {
         let generated = try root(for: configuration)
         let route = try XCTUnwrap(generated["route"] as? [String: Any])
         let rules = try XCTUnwrap(route["rules"] as? [[String: Any]])
-        XCTAssertEqual(rules.first { $0["process_path_regex"] != nil }?["outbound"] as? String, "proxy-de")
+        XCTAssertEqual(rules.first { $0["process_path_regex"] != nil && $0["ip_cidr"] == nil }?["outbound"] as? String, "proxy-us")
         XCTAssertEqual(rules.last?["outbound"] as? String, "direct")
 
-        var ungrouped = configuration
-        ungrouped.applications[0].groupID = nil
-        let ungroupedRules = try XCTUnwrap((root(for: ungrouped)["route"] as? [String: Any])?["rules"] as? [[String: Any]])
-        XCTAssertEqual(ungroupedRules.first { $0["process_path_regex"] != nil }?["outbound"] as? String, "proxy-us")
+        var inherited = configuration
+        inherited.applications[0].profileID = nil
+        let inheritedRules = try XCTUnwrap((root(for: inherited)["route"] as? [String: Any])?["rules"] as? [[String: Any]])
+        XCTAssertEqual(inheritedRules.first { $0["process_path_regex"] != nil && $0["ip_cidr"] == nil }?["outbound"] as? String, "proxy-de")
     }
 
     func testPerApplicationLocalAccessPrecedesGroupProxyAndBlockRoutes() throws {
@@ -244,28 +408,23 @@ final class SingBoxConfigurationTests: XCTestCase {
         let generated = try JSONSerialization.jsonObject(with: data) as? [String: Any]
         let rules = try XCTUnwrap((generated?["route"] as? [String: Any])?["rules"] as? [[String: Any]])
 
-        for app in [groupedApp, blockedApp, defaultApp] {
-            let matching = rules.enumerated().filter { matches(app.executablePath, rule: $0.element) }
-            let connected = try XCTUnwrap(matching.first { ($0.element["ip_cidr"] as? [String]) == [network.cidr] })
-            let privateFallback = try XCTUnwrap(matching.first { ($0.element["ip_cidr"] as? [String])?.contains("192.168.0.0/16") == true })
-            XCTAssertEqual(connected.element["outbound"] as? String, network.outboundTag)
-            XCTAssertEqual(privateFallback.element["outbound"] as? String, SingBoxConfigurationGenerator.localDirectTag)
-            XCTAssertLessThan(connected.offset, privateFallback.offset)
-            XCTAssertFalse(matching.contains { $0.element["ip_cidr"] == nil &&
-                ($0.element["outbound"] as? String) == SingBoxConfigurationGenerator.localDirectTag })
-        }
+        let matching = rules.enumerated().filter { matches(groupedApp.executablePath, rule: $0.element) }
+        let privateFallback = try XCTUnwrap(matching.first { ($0.element["ip_cidr"] as? [String])?.contains("192.168.0.0/16") == true })
+        XCTAssertEqual(privateFallback.element["outbound"] as? String, SingBoxConfigurationGenerator.localDirectTag)
+        XCTAssertFalse(matching.contains { ($0.element["outbound"] as? String) == network.outboundTag })
         let groupProxy = try XCTUnwrap(rules.firstIndex { matches(groupedApp.executablePath, rule: $0)
-            && ($0["outbound"] as? String) == "proxy-de" })
+            && ($0["outbound"] as? String) == "proxy-us" })
         let localGroup = try XCTUnwrap(rules.firstIndex { matches(groupedApp.executablePath, rule: $0)
-            && ($0["outbound"] as? String) == network.outboundTag })
+            && ($0["outbound"] as? String) == SingBoxConfigurationGenerator.localDirectTag })
         XCTAssertLessThan(localGroup, groupProxy)
         XCTAssertFalse(rules.contains { matches(groupedApp.executablePath, rule: $0)
-            && ($0["outbound"] as? String) == "proxy-us" })
+            && ($0["outbound"] as? String) == "proxy-de" })
         let blockReject = try XCTUnwrap(rules.firstIndex { matches(blockedApp.executablePath, rule: $0)
             && ($0["action"] as? String) == "reject" })
-        let blockLocal = try XCTUnwrap(rules.firstIndex { matches(blockedApp.executablePath, rule: $0)
-            && ($0["outbound"] as? String) == network.outboundTag })
-        XCTAssertLessThan(blockLocal, blockReject)
+        XCTAssertFalse(rules.contains { matches(blockedApp.executablePath, rule: $0)
+            && ($0["outbound"] as? String) == SingBoxConfigurationGenerator.localDirectTag })
+        XCTAssertFalse(rules.contains { matches(defaultApp.executablePath, rule: $0) })
+        XCTAssertLessThan(blockReject, rules.count)
 
         if let binary = NewServerConfiguration.availableBinary() {
             let url = FileManager.default.temporaryDirectory.appendingPathComponent("ipfeat-local-access-\(UUID()).json")
@@ -296,12 +455,112 @@ final class SingBoxConfigurationTests: XCTestCase {
         XCTAssertTrue(try JSONDecoder().decode(RoutedApplication.self, from: JSONEncoder().encode(updated)).allowLocalNetwork)
     }
 
-    func testUnknownProcessPromptDefaultsOffInOlderConfiguration() throws {
+    func testPromptCompatibilitySettingsDecodeAndGeneratePolicy() throws {
         let configuration = RoutingConfiguration()
         var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(configuration)) as? [String: Any])
-        object.removeValue(forKey: "askUnknownProcesses")
+        object["askUnknownProcesses"] = false
+        object["promptEveryConnection"] = true
+        object["interceptionPromptConfigured"] = true
         let decoded = try JSONDecoder().decode(RoutingConfiguration.self, from: JSONSerialization.data(withJSONObject: object))
-        XCTAssertFalse(decoded.askUnknownProcesses)
+        let policy = try SingBoxConfigurationGenerator.liveConfiguration(for: decoded).policy
+        let document = try XCTUnwrap(JSONSerialization.jsonObject(with: policy) as? [String: Any])
+        XCTAssertEqual(document["ask_unknown_processes"] as? Bool, false)
+        XCTAssertEqual(document["prompt_every_connection"] as? Bool, true)
+        XCTAssertEqual(document["initial_prompt_required"] as? Bool, false)
+    }
+
+    func testSavedProcessGroupKeepsRoutesAndPromptsForChildren() throws {
+        let parent = SavedProcessRoute(executablePath: "/Applications/Cursor.app/Contents/MacOS/Cursor",
+                                       route: .outbound("proxy-us"))
+        var configuration = RoutingConfiguration(mainConfigurationJSON: mainConfiguration)
+        configuration.savedProcessRoutes = [parent]
+        configuration.ensureSavedProcessGroup()
+        XCTAssertEqual(configuration.savedProcessRoutes[0].groupID, RoutingConfiguration.savedProcessGroupID)
+        XCTAssertTrue(configuration.groups[0].usesIndividualRoutes)
+        configuration.childCommandChoices = [ChildCommandChoice(applicationID: parent.id,
+                                                                 executablePath: "/usr/bin/ssh",
+                                                                 route: .outbound("proxy-de"))]
+        let live = try SingBoxConfigurationGenerator.liveConfiguration(for: configuration)
+        let policyData = live.policy
+        let policy = try XCTUnwrap(JSONSerialization.jsonObject(with: policyData) as? [String: Any])
+        let prompts = try XCTUnwrap(policy["prompts"] as? [[String: Any]])
+        let parentPrompt = try XCTUnwrap(prompts.first { ($0["application_id"] as? String) == parent.id.uuidString })
+        let patterns = try XCTUnwrap(parentPrompt["process_path_regex"] as? [String])
+        XCTAssertTrue(try patterns.contains { pattern in
+            try NSRegularExpression(pattern: pattern).firstMatch(in: parent.executablePath,
+                range: NSRange(parent.executablePath.startIndex..., in: parent.executablePath)) != nil
+        })
+        let rules = try XCTUnwrap(policy["rules"] as? [[String: Any]])
+        XCTAssertTrue(rules.contains { ($0["process_path"] as? [String])?.contains(parent.executablePath) == true &&
+            ($0["outbound"] as? String) == "proxy-us" && $0["ip_cidr"] == nil })
+        XCTAssertTrue(rules.contains { ($0["process_path"] as? [String]) == ["/usr/bin/ssh"] &&
+            $0["ancestor_process_path_regex"] != nil && ($0["outbound"] as? String) == "proxy-de" })
+        if let binary = ProcessInfo.processInfo.environment["IPFEAT_PATCHED_SING_BOX"] {
+            let baseURL = FileManager.default.temporaryDirectory.appendingPathComponent("ipfeat-saved-parent-\(UUID()).json")
+            let policyURL = FileManager.default.temporaryDirectory.appendingPathComponent("ipfeat-saved-parent-policy-\(UUID()).json")
+            defer {
+                try? FileManager.default.removeItem(at: baseURL)
+                try? FileManager.default.removeItem(at: policyURL)
+            }
+            try live.base.write(to: baseURL)
+            try live.policy.write(to: policyURL)
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: binary)
+            process.arguments = ["check", "-c", baseURL.path, "--ipfeat-policy", policyURL.path]
+            let output = Pipe()
+            process.standardError = output
+            try process.run()
+            process.waitUntilExit()
+            XCTAssertEqual(process.terminationStatus, 0,
+                           String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self))
+        }
+    }
+
+    func testLegacySavedRouteKeepsChildPromptOffWhileNewRouteDefaultsOn() throws {
+        let fresh = SavedProcessRoute(executablePath: "/usr/bin/git", route: .outbound("proxy-us"))
+        XCTAssertTrue(fresh.askChildCommands)
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(fresh)) as? [String: Any])
+        object.removeValue(forKey: "askChildCommands")
+        let legacy = try JSONDecoder().decode(SavedProcessRoute.self, from: JSONSerialization.data(withJSONObject: object))
+        XCTAssertFalse(legacy.askChildCommands)
+    }
+
+    func testSavedProcessPromptMigrationEnablesExistingRoutesOnlyOnce() {
+        var configuration = RoutingConfiguration()
+        configuration.savedProcessRoutes = [SavedProcessRoute(executablePath: "/usr/bin/git",
+                                                               route: .outbound("direct"),
+                                                               askChildCommands: false)]
+        configuration.ensureSavedProcessGroup()
+        XCTAssertTrue(configuration.savedProcessRoutes[0].askChildCommands)
+        XCTAssertTrue(configuration.savedProcessChildPromptsMigrated)
+        configuration.savedProcessRoutes[0].askChildCommands = false
+        configuration.ensureSavedProcessGroup()
+        XCTAssertFalse(configuration.savedProcessRoutes[0].askChildCommands)
+    }
+
+    func testSavedProcessLocalPermissionControlsPrivateRouteAndSurvivesCoding() throws {
+        var configuration = RoutingConfiguration(mainConfigurationJSON: mainConfiguration)
+        let process = SavedProcessRoute(executablePath: "/usr/bin/vncviewer",
+                                        route: .outbound("proxy-us"), allowLocalNetwork: false)
+        configuration.savedProcessRoutes = [process]
+        let restored = try JSONDecoder().decode(RoutingConfiguration.self,
+                                                from: JSONEncoder().encode(configuration))
+        XCTAssertFalse(restored.savedProcessRoutes[0].allowLocalNetwork)
+        let denied = try SingBoxConfigurationGenerator.liveConfiguration(for: restored).policy
+        let deniedRules = try XCTUnwrap((JSONSerialization.jsonObject(with: denied) as? [String: Any])?["rules"] as? [[String: Any]])
+        XCTAssertTrue(deniedRules.contains { ($0["process_path"] as? [String])?.contains(process.executablePath) == true &&
+            ($0["outbound"] as? String) == SingBoxConfigurationGenerator.localDirectTag })
+        XCTAssertFalse(deniedRules.contains { ($0["process_path"] as? [String])?.contains(process.executablePath) == true &&
+            ($0["action"] as? String) == "reject" })
+        XCTAssertTrue(deniedRules.contains { ($0["process_path"] as? [String])?.contains(process.executablePath) == true &&
+            ($0["outbound"] as? String) == "proxy-us" && $0["ip_cidr"] == nil })
+
+        configuration.savedProcessRoutes[0].allowLocalNetwork = true
+        let allowed = try SingBoxConfigurationGenerator.liveConfiguration(for: configuration).policy
+        let allowedRules = try XCTUnwrap((JSONSerialization.jsonObject(with: allowed) as? [String: Any])?["rules"] as? [[String: Any]])
+        XCTAssertTrue(allowedRules.contains { ($0["process_path"] as? [String])?.contains(process.executablePath) == true &&
+            ($0["outbound"] as? String) == SingBoxConfigurationGenerator.localDirectTag &&
+            ($0["ip_cidr"] as? [String])?.contains("192.168.0.0/16") == true })
     }
 
     func testManagedRulesComeBeforeMainConfigurationRules() throws {
@@ -314,13 +573,16 @@ final class SingBoxConfigurationTests: XCTestCase {
         let root = try root(for: configuration)
         let route = try XCTUnwrap(root["route"] as? [String: Any])
         let rules = try XCTUnwrap(route["rules"] as? [[String: Any]])
-        XCTAssertEqual(rules.count, 6)
-        XCTAssertEqual(rules[2]["inbound"] as? [String], [SingBoxConfigurationGenerator.updaterInboundTag])
-        XCTAssertNotNil(rules[3]["process_path_regex"])
-        XCTAssertEqual(rules[3]["outbound"] as? String, "proxy-de")
-        XCTAssertEqual(rules[4]["inbound"] as? [String], [SingBoxConfigurationGenerator.managedInboundTag])
-        XCTAssertEqual(rules[4]["outbound"] as? String, "direct")
-        XCTAssertEqual(rules[5]["outbound"] as? String, "direct")
+        let appPath = configuration.applications[0].executablePath
+        let localIndex = try XCTUnwrap(rules.firstIndex { matches(appPath, rule: $0)
+            && ($0["outbound"] as? String) == SingBoxConfigurationGenerator.localDirectTag })
+        let proxyIndex = try XCTUnwrap(rules.firstIndex { matches(appPath, rule: $0)
+            && ($0["outbound"] as? String) == "proxy-de" })
+        let defaultIndex = try XCTUnwrap(rules.firstIndex { ($0["inbound"] as? [String]) == [SingBoxConfigurationGenerator.managedInboundTag]
+            && $0["ip_cidr"] == nil && ($0["outbound"] as? String) == "direct" })
+        XCTAssertLessThan(localIndex, proxyIndex)
+        XCTAssertLessThan(proxyIndex, defaultIndex)
+        XCTAssertEqual(rules.last?["outbound"] as? String, "direct")
     }
 
     func testSelectedDefaultRouteCoversUnassignedAppsBeforeImportedRules() throws {
@@ -361,7 +623,7 @@ final class SingBoxConfigurationTests: XCTestCase {
         XCTAssertEqual(oldGroup.color, .blue)
     }
 
-    func testGroupWithoutProfileUsesDefaultEvenWithSavedPersonalProfile() throws {
+    func testGroupWithoutProfileKeepsPersonalProfile() throws {
         let personal = RoutingProfile(name: "Personal", outboundTag: "proxy-us")
         let group = RoutingGroup(name: "Work", profileID: nil)
         let app = application(name: "Browser", groupID: group.id, profileID: personal.id)
@@ -369,9 +631,9 @@ final class SingBoxConfigurationTests: XCTestCase {
             profiles: [personal], groups: [group], applications: [app],
             mainConfigurationJSON: mainConfiguration, defaultRoute: .outbound("proxy-de")
         )
-        XCTAssertNil(SingBoxConfigurationGenerator.effectiveProfileID(for: app, configuration: configuration))
+        XCTAssertEqual(SingBoxConfigurationGenerator.effectiveProfileID(for: app, configuration: configuration), personal.id)
         let rules = try XCTUnwrap((root(for: configuration)["route"] as? [String: Any])?["rules"] as? [[String: Any]])
-        XCTAssertFalse(rules.contains { matches(app.executablePath, rule: $0) })
+        XCTAssertTrue(rules.contains { matches(app.executablePath, rule: $0) && ($0["outbound"] as? String) == "proxy-us" })
     }
 
     func testLocalAndBlockedDefaultsRejectUnassignedTunTraffic() throws {
@@ -383,7 +645,7 @@ final class SingBoxConfigurationTests: XCTestCase {
             let rules = try XCTUnwrap(route["rules"] as? [[String: Any]])
             let defaultRules = rules.filter {
                 ($0["inbound"] as? [String]) == [SingBoxConfigurationGenerator.managedInboundTag]
-                    && $0["ip_version"] == nil
+                    && $0["port"] == nil && $0["ip_version"] == nil
             }
             XCTAssertEqual(defaultRules.last?["action"] as? String, "reject")
             if choice == .localOnly {
@@ -402,7 +664,8 @@ final class SingBoxConfigurationTests: XCTestCase {
         let decoded = try JSONDecoder().decode(RoutingConfiguration.self, from: JSONEncoder().encode(configuration))
         XCTAssertTrue(decoded.webKitProxyEnabled)
         let rules = try XCTUnwrap((root(for: decoded)["route"] as? [String: Any])?["rules"] as? [[String: Any]])
-        let webKitIndex = try XCTUnwrap(rules.firstIndex { ($0["process_name"] as? [String]) == ["com.apple.WebKit.Networking"] })
+        let webKitIndex = try XCTUnwrap(rules.firstIndex { ($0["process_name"] as? [String]) == ["com.apple.WebKit.Networking"]
+            && $0["ip_cidr"] == nil })
         let defaultIndex = try XCTUnwrap(rules.firstIndex {
             ($0["inbound"] as? [String]) == [SingBoxConfigurationGenerator.managedInboundTag]
                 && ($0["action"] as? String) == "reject"
@@ -425,7 +688,8 @@ final class SingBoxConfigurationTests: XCTestCase {
         let restored = try JSONDecoder().decode(RoutingConfiguration.self, from: JSONEncoder().encode(configuration))
         XCTAssertEqual(restored.webKitProfileID, profile.id)
         let rules = try XCTUnwrap((root(for: restored)["route"] as? [String: Any])?["rules"] as? [[String: Any]])
-        let selected = try XCTUnwrap(rules.first { ($0["process_name"] as? [String]) == ["com.apple.WebKit.Networking"] })
+        let selected = try XCTUnwrap(rules.first { ($0["process_name"] as? [String]) == ["com.apple.WebKit.Networking"]
+            && $0["ip_cidr"] == nil })
         XCTAssertEqual(selected["outbound"] as? String, "proxy-de")
 
         let blocked = RoutingConfiguration(profiles: [.block], mainConfigurationJSON: mainConfiguration,
@@ -464,7 +728,8 @@ final class SingBoxConfigurationTests: XCTestCase {
         XCTAssertNotEqual(before.policy, after.policy)
         let policy = try XCTUnwrap(JSONSerialization.jsonObject(with: after.policy) as? [String: Any])
         let rules = try XCTUnwrap(policy["rules"] as? [[String: Any]])
-        XCTAssertEqual(rules.first { ($0["process_name"] as? [String]) == ["com.apple.WebKit.Networking"] }?["outbound"] as? String,
+        XCTAssertEqual(rules.first { ($0["process_name"] as? [String]) == ["com.apple.WebKit.Networking"]
+            && $0["ip_cidr"] == nil }?["outbound"] as? String,
                        "proxy-de")
     }
 
@@ -499,15 +764,20 @@ final class SingBoxConfigurationTests: XCTestCase {
     func testGeneratorPreservesMainConfigurationAndAddsStableTun() throws {
         let root = try root(for: RoutingConfiguration(mainConfigurationJSON: mainConfiguration))
         let inbounds = try XCTUnwrap(root["inbounds"] as? [[String: Any]])
-        XCTAssertEqual(inbounds.first?["interface_name"] as? String, "utun100")
+        XCTAssertNil(inbounds.first?["interface_name"])
+        XCTAssertEqual(inbounds.first?["route_exclude_address"] as? [String], ["255.255.255.255/32"])
         let dns = try XCTUnwrap(root["dns"] as? [String: Any])
         XCTAssertEqual(dns["strategy"] as? String, "ipv4_only")
         let route = try XCTUnwrap(root["route"] as? [String: Any])
         let rules = try XCTUnwrap(route["rules"] as? [[String: Any]])
-        XCTAssertEqual(rules[0]["action"] as? String, "hijack-dns")
+        XCTAssertEqual(rules[0]["action"] as? String, "reject")
         XCTAssertEqual(rules[0]["ip_version"] as? Int, 6)
-        XCTAssertEqual(rules[1]["action"] as? String, "reject")
-        XCTAssertEqual(rules[1]["ip_version"] as? Int, 6)
+        let dnsRule = try XCTUnwrap(rules.first { ($0["action"] as? String) == "hijack-dns" })
+        XCTAssertEqual(dnsRule["type"] as? String, "logical")
+        let dnsConditions = try XCTUnwrap(dnsRule["rules"] as? [[String: Any]])
+        XCTAssertTrue(dnsConditions.contains { ($0["port"] as? [Int]) == [53] })
+        XCTAssertTrue(dnsConditions.contains { ($0["ip_cidr"] as? [String])?.contains("192.168.0.0/16") == true
+            && ($0["invert"] as? Bool) == true })
         let experimental = try XCTUnwrap(root["experimental"] as? [String: Any])
         XCTAssertEqual(experimental["cache_file"] as? [String: Bool], ["enabled": true])
     }
@@ -520,7 +790,7 @@ final class SingBoxConfigurationTests: XCTestCase {
         let root = try root(for: RoutingConfiguration(mainConfigurationJSON: json))
         let inbounds = try XCTUnwrap(root["inbounds"] as? [[String: Any]])
         XCTAssertEqual(inbounds.filter { ($0["type"] as? String) == "tun" }.count, 1)
-        XCTAssertEqual(inbounds.first?["interface_name"] as? String, "utun100")
+        XCTAssertNil(inbounds.first?["interface_name"])
         XCTAssertTrue(inbounds.contains { ($0["tag"] as? String) == "mixed-in" })
         XCTAssertFalse(inbounds.contains { ($0["tag"] as? String) == "old-tun" })
     }
@@ -635,7 +905,7 @@ final class SingBoxConfigurationTests: XCTestCase {
         })
     }
 
-    func testLocalNetworkUsesConnectedInterfaceBeforePrivateFallbackAndReject() throws {
+    func testLocalNetworkUsesDynamicDirectBeforeReject() throws {
         let en0 = try XCTUnwrap(LocalIPv4Network(
             interface: "en0", address: 0xc0a8_0b64, mask: 0xffff_ff00
         ))
@@ -656,21 +926,19 @@ final class SingBoxConfigurationTests: XCTestCase {
         )
         let root = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
         let outbounds = try XCTUnwrap(root["outbounds"] as? [[String: Any]])
-        let lan = try XCTUnwrap(outbounds.first { ($0["tag"] as? String) == en0.outboundTag })
+        let lan = try XCTUnwrap(outbounds.first { ($0["tag"] as? String) == SingBoxConfigurationGenerator.localDirectTag })
         XCTAssertEqual(lan["type"] as? String, "direct")
-        XCTAssertEqual(lan["bind_interface"] as? String, "en0")
+        XCTAssertNil(lan["bind_interface"])
 
         let route = try XCTUnwrap(root["route"] as? [String: Any])
         let rules = try XCTUnwrap(route["rules"] as? [[String: Any]])
         let appRules = rules.filter { matches(app.executablePath, rule: $0) }
-        let en0Index = try XCTUnwrap(appRules.firstIndex { ($0["ip_cidr"] as? [String]) == [en0.cidr] })
         let fallbackIndex = try XCTUnwrap(appRules.firstIndex {
             ($0["outbound"] as? String) == SingBoxConfigurationGenerator.localDirectTag
         })
         let rejectIndex = try XCTUnwrap(appRules.firstIndex { ($0["action"] as? String) == "reject" })
-        XCTAssertLessThan(en0Index, fallbackIndex)
         XCTAssertLessThan(fallbackIndex, rejectIndex)
-        XCTAssertEqual(appRules[en0Index]["outbound"] as? String, en0.outboundTag)
+        XCTAssertFalse(appRules.contains { ($0["outbound"] as? String) == en0.outboundTag })
 
         let binary = "/opt/homebrew/bin/sing-box"
         if FileManager.default.isExecutableFile(atPath: binary) {
@@ -686,6 +954,60 @@ final class SingBoxConfigurationTests: XCTestCase {
             process.waitUntilExit()
             let output = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
             XCTAssertEqual(process.terminationStatus, 0, output)
+        }
+    }
+
+    func testUnlistedProcessUsesDirectForPrivateAndSelectedDefaultForPublicIPv4() throws {
+        let lan = try XCTUnwrap(LocalIPv4Network(interface: "en6", address: 0xc0a8_4d64,
+                                                 mask: 0xffff_ff00))
+        let configuration = RoutingConfiguration(mainConfigurationJSON: mainConfiguration,
+                                                 defaultRoute: .outbound("proxy-us"))
+        let live = try SingBoxConfigurationGenerator.liveConfiguration(for: configuration,
+                                                                        localNetworks: [lan])
+        let policy = try XCTUnwrap(JSONSerialization.jsonObject(with: live.policy) as? [String: Any])
+        let rules = try XCTUnwrap(policy["rules"] as? [[String: Any]])
+        let localRule = try XCTUnwrap(rules.firstIndex { ($0["inbound"] as? [String]) == [SingBoxConfigurationGenerator.managedInboundTag]
+            && ($0["ip_cidr"] as? [String])?.contains("192.168.0.0/16") == true
+            && $0["port"] == nil
+            && ($0["outbound"] as? String) == SingBoxConfigurationGenerator.localDirectTag })
+        XCTAssertFalse(rules.contains { ($0["ip_cidr"] as? [String]) == [lan.cidr] &&
+            $0["process_path"] == nil })
+        let root = try XCTUnwrap(JSONSerialization.jsonObject(with: live.base) as? [String: Any])
+        let route = try XCTUnwrap(root["route"] as? [String: Any])
+        let baseRules = try XCTUnwrap(route["rules"] as? [[String: Any]])
+        let proxyIndex = try XCTUnwrap(baseRules.firstIndex { ($0["outbound"] as? String) == "proxy-us" &&
+            $0["ip_cidr"] == nil && ($0["inbound"] as? [String]) == [SingBoxConfigurationGenerator.managedInboundTag] })
+        let baseLocalIndex = try XCTUnwrap(baseRules.firstIndex { ($0["inbound"] as? [String]) == [SingBoxConfigurationGenerator.managedInboundTag]
+            && ($0["ip_cidr"] as? [String])?.contains("192.168.0.0/16") == true
+            && $0["port"] == nil
+            && ($0["outbound"] as? String) == SingBoxConfigurationGenerator.localDirectTag })
+        XCTAssertLessThan(baseLocalIndex, proxyIndex)
+        XCTAssertEqual((rules[localRule]["action"] as? String), "route")
+
+        let blocked = RoutingConfiguration(mainConfigurationJSON: mainConfiguration, defaultRoute: .block)
+        let blockedPolicy = try SingBoxConfigurationGenerator.liveConfiguration(for: blocked,
+                                                                                 localNetworks: [lan]).policy
+        let blockedRules = try XCTUnwrap((JSONSerialization.jsonObject(with: blockedPolicy) as? [String: Any])?["rules"] as? [[String: Any]])
+        XCTAssertFalse(blockedRules.contains { ($0["ip_is_private"] as? Bool) == true &&
+            $0["process_path"] == nil })
+        if let binary = ProcessInfo.processInfo.environment["IPFEAT_PATCHED_SING_BOX"] {
+            let baseURL = FileManager.default.temporaryDirectory.appendingPathComponent("ipfeat-private-base-\(UUID()).json")
+            let policyURL = FileManager.default.temporaryDirectory.appendingPathComponent("ipfeat-private-policy-\(UUID()).json")
+            defer {
+                try? FileManager.default.removeItem(at: baseURL)
+                try? FileManager.default.removeItem(at: policyURL)
+            }
+            try live.base.write(to: baseURL)
+            try live.policy.write(to: policyURL)
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: binary)
+            process.arguments = ["check", "-c", baseURL.path, "--ipfeat-policy", policyURL.path]
+            let output = Pipe()
+            process.standardError = output
+            try process.run()
+            process.waitUntilExit()
+            XCTAssertEqual(process.terminationStatus, 0,
+                           String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self))
         }
     }
 

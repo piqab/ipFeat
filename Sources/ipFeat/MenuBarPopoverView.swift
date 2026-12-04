@@ -38,7 +38,7 @@ struct MenuBarPopoverView: View {
         var result = store.configuration.groups.compactMap { group -> AppRow? in
             let members = applications.filter { $0.groupID == group.id }
             guard !members.isEmpty else { return nil }
-            return AppRow(id: group.id.uuidString, groupID: group.id, name: group.name,
+            return AppRow(id: group.id.uuidString, groupID: group.id, name: group.displayName,
                           color: group.color.menuColor, applications: members)
         }
         let groupIDs = Set(store.configuration.groups.map(\.id))

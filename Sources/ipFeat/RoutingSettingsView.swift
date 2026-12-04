@@ -1,6 +1,18 @@
 import AppKit
 import SwiftUI
 
+@MainActor
+private enum RoutingIconCache {
+    static let icons = NSCache<NSString, NSImage>()
+
+    static func icon(for path: String) -> NSImage {
+        if let cached = icons.object(forKey: path as NSString) { return cached }
+        let loaded = NSWorkspace.shared.icon(forFile: path)
+        icons.setObject(loaded, forKey: path as NSString)
+        return loaded
+    }
+}
+
 enum RoutingSettingsSection { case programs, profiles }
 
 private enum GroupEntry: Identifiable {
@@ -29,16 +41,21 @@ struct RoutingSettingsView: View {
     @State private var processRouteError: String?
     @State private var expandedGroupIDs: Set<UUID> = []
     @State private var isUngroupedExpanded = false
-    @State private var isSavedProcessExpanded = false
     @State private var isRedirectsExpanded = false
     @State private var isDomainsExpanded = false
     @State private var domainSearch = ""
+    @State private var isIPRoutesExpanded = false
+    @State private var ipRouteSearch = ""
+    @State private var editingIPRoute: SavedIPRoute?
+    @State private var ipRouteError: String?
     @State private var programSearch = ""
     @State private var editingDomainRule: DomainRouteRule?
     @State private var editingGroupID: UUID?
     @State private var selectedApplicationIDs: Set<UUID> = []
     @State private var selectedProcessRouteIDs: Set<UUID> = []
     @ObservedObject private var traffic = TrafficStatistics.shared
+    @State private var applicationTraffic: [UUID: TrafficBytes] = [:]
+    @State private var trafficCalculationGeneration = 0
     @State private var isProgramsVisible = false
     @State private var trafficResetApplication: RoutedApplication?
     @State private var trafficResetError: String?
@@ -52,6 +69,8 @@ struct RoutingSettingsView: View {
                     defaultRouteSection
                     Divider()
                     domainsSection
+                    Divider()
+                    ipRoutesSection
                     Divider()
                     applicationsSection
                     Divider()
@@ -70,15 +89,28 @@ struct RoutingSettingsView: View {
                 try store.saveDomainRule(updated)
             }
         }
+        .sheet(item: $editingIPRoute) { route in
+            IPRouteEditorView(route: route, groups: store.configuration.groups, profiles: store.configuration.profiles) {
+                try store.saveSavedIPRoute($0)
+                ipRouteError = nil
+            }
+        }
         .onAppear {
             if case .programs = section {
                 isProgramsVisible = true
-                traffic.refresh(applications: store.configuration.applications)
+                traffic.refreshInBackground(applications: store.configuration.applications)
+                refreshApplicationTraffic()
             }
         }
         .onDisappear { isProgramsVisible = false }
         .onReceive(trafficTimer) { _ in
-            if isProgramsVisible { traffic.refresh(applications: store.configuration.applications) }
+            if isProgramsVisible { traffic.refreshInBackground(applications: store.configuration.applications) }
+        }
+        .onChange(of: traffic.live?.updatedAt) { _ in
+            if isProgramsVisible { refreshApplicationTraffic() }
+        }
+        .onChange(of: store.configuration.applications) { _ in
+            if isProgramsVisible { refreshApplicationTraffic() }
         }
         .confirmationDialog("Reset traffic counter?", isPresented: Binding(
             get: { trafficResetApplication != nil },
@@ -89,6 +121,7 @@ struct RoutingSettingsView: View {
                     do {
                         traffic.refresh(applications: store.configuration.applications)
                         try traffic.resetApplication(application, applications: store.configuration.applications)
+                        refreshApplicationTraffic()
                         trafficResetError = nil
                     } catch { trafficResetError = error.localizedDescription }
                 }
@@ -137,9 +170,72 @@ struct RoutingSettingsView: View {
                         }.buttonStyle(.borderless)
                     }
                 }
-                Text("Rules apply to every program before its normal route. A blocked program stays blocked. More specific domains win. Install patch 1.14.4-8 to skip process prompts for matching domains. Only IPv4 connections are routed.")
+                Text("Rules apply to every program before its normal route. A blocked program stays blocked. More specific domains win. Patch 1.14.4-17 can optionally prompt for every intercepted connection. Only IPv4 connections are routed.")
                     .font(.caption).foregroundStyle(.secondary)
             }
+        }
+    }
+
+    private var ipRoutesSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                categoryDisclosureButton(isExpanded: $isIPRoutesExpanded, title: "IP routes")
+                Text("IP routes").font(.headline)
+                Spacer()
+                Button("Add IP route", systemImage: "plus") {
+                    editingIPRoute = SavedIPRoute(address: "")
+                    isIPRoutesExpanded = true
+                }
+            }
+            if isIPRoutesExpanded {
+                TextField("Search IP addresses", text: $ipRouteSearch)
+                    .textFieldStyle(.roundedBorder)
+                if let ipRouteError {
+                    Text(ipRouteError).font(.caption).foregroundStyle(.red)
+                }
+                let visible = store.configuration.savedIPRoutes
+                    .filter { ipRouteSearch.isEmpty || $0.address.contains(ipRouteSearch) }
+                    .sorted { $0.address.localizedStandardCompare($1.address) == .orderedAscending }
+                if visible.isEmpty {
+                    Text(LocalizedStringKey(ipRouteSearch.isEmpty ? "No saved IP routes" : "No matching IP addresses"))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                ForEach(visible) { route in
+                    savedIPRow(route)
+                }
+            }
+        }
+    }
+
+    private func savedIPRow(_ route: SavedIPRoute) -> some View {
+        let configuration = store.configuration
+        let profileID = configuration.effectiveProfileID(groupID: route.groupID, profileID: route.profileID)
+        let profile = configuration.profiles.first { $0.id == profileID }
+        let group = configuration.groups.first { $0.id == route.groupID }
+        return HStack {
+            Toggle("Enable route", isOn: Binding(
+                get: { store.configuration.savedIPRoutes.first(where: { $0.id == route.id })?.enabled ?? false },
+                set: { enabled in
+                    do {
+                        try store.setSavedIPRouteEnabled(route.id, enabled: enabled)
+                        ipRouteError = nil
+                    } catch { ipRouteError = error.localizedDescription }
+                }
+            )).labelsHidden()
+            Text(route.address).font(.body.monospaced()).textSelection(.enabled)
+            Image(systemName: "arrow.right").foregroundStyle(.secondary)
+            Text(profile?.displayName ?? defaultRouteTitle)
+            if let group {
+                Text(group.displayName).font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button("Edit") { editingIPRoute = route }
+            Button("Delete", systemImage: "trash", role: .destructive) {
+                store.removeSavedIPRoute(route.id)
+                ipRouteError = nil
+            }
+            .labelStyle(.iconOnly)
+            .buttonStyle(.borderless)
         }
     }
 
@@ -203,7 +299,7 @@ struct RoutingSettingsView: View {
                 get: { store.configuration.askUnknownProcesses },
                 set: { store.setAskUnknownProcesses($0) }
             ))
-            Text("At the first public IPv4 connection of an unlisted app, command or background process. Save route adds a permanent rule in Programs → Saved from route prompts; Use once applies only to this launch. Requires patch 1.14.4-8. After 20 seconds without an answer, the first connection is blocked; the window stays open for later connections.")
+            Text("The first intercepted IPv4 flow opens prompt settings. Unknown, local, unidentified and every-connection prompts remain configurable in sing-box settings. Requires patch 1.14.4-17.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
@@ -316,8 +412,6 @@ struct RoutingSettingsView: View {
     }
 
     private var applicationsSection: some View {
-        let applicationTraffic = traffic.totals(applications: store.configuration.applications,
-                                                period: .all, today: TrafficStatistics.todayString()).applications
         return VStack(alignment: .leading, spacing: 8) {
             TextField("Search apps, groups and saved processes", text: $programSearch)
                 .textFieldStyle(.roundedBorder)
@@ -344,7 +438,7 @@ struct RoutingSettingsView: View {
                 Text(message).font(.caption).foregroundStyle(.red)
             }
             ForEach(store.configuration.groups.filter { group in
-                programSearch.isEmpty || group.name.localizedCaseInsensitiveContains(programSearch)
+                programSearch.isEmpty || group.displayName.localizedCaseInsensitiveContains(programSearch)
                     || store.configuration.applications.contains { $0.groupID == group.id && applicationMatchesSearch($0, query: programSearch) }
                     || store.configuration.savedProcessRoutes.contains {
                         $0.groupID == group.id && matchesSearch(processName($0), path: $0.executablePath, query: programSearch)
@@ -381,9 +475,6 @@ struct RoutingSettingsView: View {
             .padding(12)
             .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
             }
-            if programSearch.isEmpty || !filteredSavedProcessRoutes.isEmpty {
-            savedProcessCategory
-            }
         }
     }
 
@@ -398,8 +489,26 @@ struct RoutingSettingsView: View {
         ungroupedApplications.filter { applicationMatchesSearch($0, query: programSearch) }
     }
 
+    @MainActor
+    private func refreshApplicationTraffic() {
+        trafficCalculationGeneration += 1
+        let generation = trafficCalculationGeneration
+        let snapshot = traffic.state
+        let live = traffic.live
+        let applications = store.configuration.applications
+        let today = TrafficStatistics.todayString()
+        Task {
+            let totals = await Task.detached(priority: .utility) {
+                TrafficStatistics.totals(snapshot: snapshot, live: live, applications: applications,
+                                         period: .all, today: today).applications
+            }.value
+            guard trafficCalculationGeneration == generation else { return }
+            applicationTraffic = totals
+        }
+    }
+
     private func groupCard(_ group: RoutingGroup, applicationTraffic: [UUID: TrafficBytes]) -> some View {
-        let query = group.name.localizedCaseInsensitiveContains(programSearch) ? "" : programSearch
+        let query = group.displayName.localizedCaseInsensitiveContains(programSearch) ? "" : programSearch
         let members = store.configuration.applications
             .filter { $0.groupID == group.id && applicationMatchesSearch($0, query: query) }
             .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
@@ -408,6 +517,9 @@ struct RoutingSettingsView: View {
             .sorted { processName($0).localizedStandardCompare(processName($1)) == .orderedAscending }
         let entries = (members.map(GroupEntry.application) + routes.map(GroupEntry.process))
             .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        let appCount = store.configuration.applications.filter { $0.groupID == group.id }.count
+        let processCount = store.configuration.savedProcessRoutes.filter { $0.groupID == group.id }.count
+        let entryCount = appCount + processCount
         let isCollapsed = !expandedGroupIDs.contains(group.id) && (programSearch.isEmpty || entries.isEmpty)
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
@@ -421,11 +533,11 @@ struct RoutingSettingsView: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel(isCollapsed ? "Развернуть группу" : "Свернуть группу")
                 Circle().fill(group.color.displayColor).frame(width: 12, height: 12)
-                Text(group.name)
+                Text(group.displayName)
                     .font(.headline)
                     .foregroundStyle(group.color.displayColor)
                     .lineLimit(1)
-                Text("\(store.configuration.applications.filter { $0.groupID == group.id }.count + store.configuration.savedProcessRoutes.filter { $0.groupID == group.id }.count)")
+                Text("\(entryCount)")
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
                 Text(groupRouteTitle(group))
@@ -455,19 +567,23 @@ struct RoutingSettingsView: View {
                             .padding(16)
                             .frame(width: 350)
                     }
-                Button(role: .destructive) { store.removeGroup(group) } label: {
-                    Image(systemName: "trash")
+                if group.id != RoutingConfiguration.savedProcessGroupID {
+                    Button(role: .destructive) { store.removeGroup(group) } label: {
+                        Image(systemName: "trash")
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Удалить группу; программы останутся в разделе «Без группы»")
                 }
-                .buttonStyle(.borderless)
-                .help("Удалить группу; программы останутся в разделе «Без группы»")
             }
             if !isCollapsed {
-                if members.isEmpty && routes.isEmpty { emptyHint("Добавьте программы в группу.") }
-                ForEach(entries) { entry in
-                    switch entry {
-                    case .application(let application):
-                        applicationEditor(application, traffic: applicationTraffic[application.id] ?? TrafficBytes())
-                    case .process(let route): savedProcessRow(route)
+                if entries.isEmpty { emptyHint("Добавьте программы в группу.") }
+                LazyVStack(alignment: .leading, spacing: 8) {
+                    ForEach(entries) { entry in
+                        switch entry {
+                        case .application(let application):
+                            applicationEditor(application, traffic: applicationTraffic[application.id] ?? TrafficBytes())
+                        case .process(let route): savedProcessRow(route)
+                        }
                     }
                 }
             }
@@ -477,41 +593,11 @@ struct RoutingSettingsView: View {
         .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(group.color.displayColor.opacity(0.3)))
     }
 
-    private var filteredSavedProcessRoutes: [SavedProcessRoute] {
-        store.configuration.savedProcessRoutes
-            .filter { $0.groupID == nil && matchesSearch(processName($0), path: $0.executablePath,
-                                                       query: programSearch) }
-            .sorted { processName($0).localizedStandardCompare(processName($1)) == .orderedAscending }
-    }
-
-    private var savedProcessCategory: some View {
-        let routes = filteredSavedProcessRoutes
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                categoryDisclosureButton(isExpanded: $isSavedProcessExpanded, title: "Saved process routes")
-                Label("Saved from route prompts", systemImage: "point.3.connected.trianglepath.dotted")
-                    .font(.headline)
-                Text("\(store.configuration.savedProcessRoutes.filter { $0.groupID == nil }.count)")
-                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                Spacer()
-                categoryActions(applications: [], processRoutes: routes, currentGroupID: nil)
-            }
-            if isSavedProcessExpanded || !programSearch.isEmpty {
-            Text("A saved choice applies to future launches of this executable. Move it into a group to use the group's route. Use once in a prompt does not add a rule here.")
-                .font(.caption).foregroundStyle(.secondary)
-            ForEach(routes) { route in savedProcessRow(route) }
-            if routes.isEmpty { emptyHint("No saved process routes.") }
-            }
-        }
-        .padding(12)
-        .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
-    }
-
     private func savedProcessRow(_ route: SavedProcessRoute) -> some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack {
                 selectionButton(route.id, in: $selectedProcessRouteIDs)
-                Image(nsImage: NSWorkspace.shared.icon(forFile: route.executablePath))
+                Image(nsImage: processIcon(route))
                     .resizable().frame(width: 24, height: 24)
                 Text(processName(route)).fontWeight(.medium)
                 Spacer()
@@ -525,13 +611,12 @@ struct RoutingSettingsView: View {
                     get: { store.configuration.savedProcessRoutes.first(where: { $0.id == route.id })?.groupID },
                     set: { store.updateProcessRoutes(ids: [route.id], groupID: $0) }
                 )) {
-                    Text("Saved from prompts").tag(UUID?.none)
                     ForEach(store.configuration.groups) { group in
-                        Text(group.name).tag(Optional(group.id))
+                        Text(group.displayName).tag(Optional(group.id))
                     }
                 }
                 .frame(width: 170)
-                if route.groupID == nil {
+                if route.groupID.flatMap({ id in store.configuration.groups.first(where: { $0.id == id }) })?.usesIndividualRoutes ?? true {
                     Picker("Route", selection: Binding(
                         get: { store.configuration.savedProcessRoutes.first(where: { $0.id == route.id })?.route ?? route.route },
                         set: { store.updateProcessRoutes(ids: [route.id], route: $0) }
@@ -558,6 +643,20 @@ struct RoutingSettingsView: View {
             }
             Text(route.executablePath)
                 .font(.caption.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
+            Toggle("Ask for child process routes", isOn: Binding(
+                get: { store.configuration.savedProcessRoutes.first(where: { $0.id == route.id })?.askChildCommands ?? false },
+                set: { store.setProcessRouteChildPrompt(route.id, enabled: $0) }
+            ))
+            .controlSize(.small)
+            .help("On uses routes saved for this parent. Off uses routes from the shared list.")
+            if (LocalSingBoxPatch.activeRevision ?? LocalSingBoxPatch.latestRevision) < 20 {
+                Toggle("Allow local networks directly", isOn: Binding(
+                    get: { store.configuration.savedProcessRoutes.first(where: { $0.id == route.id })?.allowLocalNetwork ?? false },
+                    set: { store.setProcessRouteLocalAccess(route.id, enabled: $0) }
+                ))
+                .controlSize(.small)
+            }
+            childCommandChoicesView(parentID: route.id, promptsEnabled: route.askChildCommands)
             if !FileManager.default.isExecutableFile(atPath: route.executablePath) {
                 Button("Locate executable…") { chooseProcessRouteReplacement(for: route) }
                     .font(.caption)
@@ -582,7 +681,7 @@ struct RoutingSettingsView: View {
             if !selectedApps.isEmpty || !selectedRoutes.isEmpty {
                 Menu("Selected \(selectedApps.count + selectedRoutes.count)") {
                     Menu("Move to") {
-                        if currentGroupID != nil {
+                        if currentGroupID != nil && (currentGroupID != RoutingConfiguration.savedProcessGroupID || selectedRoutes.isEmpty) {
                             Button("Without group") {
                                 store.updateCategoryItems(applicationIDs: selectedApps,
                                                           processRouteIDs: selectedRoutes,
@@ -592,7 +691,7 @@ struct RoutingSettingsView: View {
                             }
                         }
                         ForEach(store.configuration.groups.filter { $0.id != currentGroupID }) { group in
-                            Button(group.name) {
+                            Button(group.displayName) {
                                 store.updateCategoryItems(applicationIDs: selectedApps,
                                                           processRouteIDs: selectedRoutes,
                                                           groupID: group.id, remove: false)
@@ -641,6 +740,22 @@ struct RoutingSettingsView: View {
         URL(fileURLWithPath: route.executablePath).lastPathComponent
     }
 
+    private func processIcon(_ route: SavedProcessRoute) -> NSImage {
+        if let cached = RoutingIconCache.icons.object(forKey: route.executablePath as NSString) {
+            return cached
+        }
+        var candidate = URL(fileURLWithPath: "/")
+        for component in URL(fileURLWithPath: route.executablePath).pathComponents.dropFirst() {
+            candidate.appendPathComponent(component)
+            if component.lowercased().hasSuffix(".app"), Bundle(url: candidate)?.executableURL != nil {
+                let icon = RoutingIconCache.icon(for: candidate.path)
+                RoutingIconCache.icons.setObject(icon, forKey: route.executablePath as NSString)
+                return icon
+            }
+        }
+        return RoutingIconCache.icon(for: route.executablePath)
+    }
+
     private func chooseProcessRouteReplacement(for route: SavedProcessRoute) {
         let panel = NSOpenPanel()
         panel.title = String(format: AppLanguage.localized("Locate %@"), processName(route))
@@ -673,19 +788,26 @@ struct RoutingSettingsView: View {
                     Text(AppLanguage.localized(color.title)).tag(color)
                 }
             }
-            Picker("Маршрут", selection: groupBinding(group, \.profileID)) {
-                Text("Общий маршрут").tag(UUID?.none)
-                ForEach(store.configuration.profiles) { profile in
-                    Text(profile.displayName).tag(Optional(profile.id))
+            if group.id == RoutingConfiguration.savedProcessGroupID {
+                Text("Individual routes").font(.caption).foregroundStyle(.secondary)
+            } else {
+                Picker("Маршрут", selection: groupBinding(group, \.profileID)) {
+                    Text("Общий маршрут").tag(UUID?.none)
+                    ForEach(store.configuration.profiles) { profile in
+                        Text(profile.displayName).tag(Optional(profile.id))
+                    }
                 }
             }
-            Text("Маршрут группы действует для всех её программ. Сохранённый личный профиль включится после переноса программы в «Без группы».")
+            Text(group.usesIndividualRoutes
+                 ? "Each member keeps its own route."
+                 : "The group route applies to apps and IPs without a personal profile.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
     }
 
     private func groupRouteTitle(_ group: RoutingGroup) -> String {
+        if group.usesIndividualRoutes { return AppLanguage.localized("Individual routes") }
         guard let profileID = group.profileID else { return defaultRouteTitle }
         guard let profile = store.configuration.profiles.first(where: { $0.id == profileID }) else {
             return "Профиль не найден"
@@ -705,7 +827,7 @@ struct RoutingSettingsView: View {
         VStack(alignment: .leading, spacing: 7) {
             HStack {
                 selectionButton(application.id, in: $selectedApplicationIDs)
-                Image(nsImage: NSWorkspace.shared.icon(forFile: application.bundlePath))
+                Image(nsImage: RoutingIconCache.icon(for: application.bundlePath))
                     .resizable()
                     .interpolation(.high)
                     .frame(width: 28, height: 28)
@@ -758,61 +880,81 @@ struct RoutingSettingsView: View {
                 Picker("Группа", selection: applicationBinding(application, \.groupID)) {
                     Text("Без группы").tag(UUID?.none)
                     ForEach(store.configuration.groups) { group in
-                        Text(group.name).tag(Optional(group.id))
+                        Text(group.displayName).tag(Optional(group.id))
                     }
                 }
-                if application.groupID == nil {
-                    Picker("Личный профиль", selection: applicationBinding(application, \.profileID)) {
-                        Text("Общий маршрут").tag(UUID?.none)
-                        ForEach(store.configuration.profiles) { profile in
-                            Text(profile.displayName).tag(Optional(profile.id))
-                        }
+                Picker("Личный профиль", selection: applicationBinding(application, \.profileID)) {
+                    Text("Общий маршрут").tag(UUID?.none)
+                    ForEach(store.configuration.profiles) { profile in
+                        Text(profile.displayName).tag(Optional(profile.id))
                     }
                 }
                 Toggle("Запускать после готовности сети", isOn: applicationBinding(application, \.launchAfterEngineReady))
             }
             .controlSize(.small)
 
-            Toggle("Доступ к локальной сети напрямую", isOn: applicationBinding(application, \.allowLocalNetwork))
-                .controlSize(.small)
-                .help("Для этой программы локальные IPv4 идут через сеть Mac при любом выбранном маршруте. Публичные адреса следуют маршруту программы или группы.")
+            if (LocalSingBoxPatch.activeRevision ?? LocalSingBoxPatch.latestRevision) < 20 {
+                Toggle("Доступ к локальной сети напрямую", isOn: applicationBinding(application, \.allowLocalNetwork))
+                    .controlSize(.small)
+                    .help("Для этой программы локальные IPv4 идут через сеть Mac при любом выбранном маршруте. Публичные адреса следуют маршруту программы или группы.")
+            }
 
             if application.bundleIdentifier != RoutingStore.selfBundleIdentifier {
                 Toggle("Спрашивать маршрут для дочерних команд", isOn: applicationBinding(application, \.askChildCommands))
+                    .toggleStyle(.checkbox)
                     .controlSize(.small)
-                if application.askChildCommands {
-                    Text("Команды по умолчанию наследуют маршрут программы. При первом внешнем IPv4-соединении неизвестной команды ipFeat предложит выбрать маршрут и запомнит его.")
-                        .font(.caption).foregroundStyle(.secondary)
-                    ForEach(store.configuration.childCommandChoices
-                        .filter { $0.applicationID == application.id }
-                        .sorted { URL(fileURLWithPath: $0.executablePath).lastPathComponent.localizedStandardCompare(
-                            URL(fileURLWithPath: $1.executablePath).lastPathComponent) == .orderedAscending }) { choice in
-                        HStack {
-                            Text(URL(fileURLWithPath: choice.executablePath).lastPathComponent)
-                                .font(.caption.monospaced())
-                            Picker("Маршрут", selection: Binding(
-                                get: { store.configuration.childCommandChoices.first(where: { $0.id == choice.id })?.route ?? choice.route },
-                                set: { store.saveChildCommandChoice(applicationID: application.id,
-                                                                     executablePath: choice.executablePath, route: $0) }
-                            )) {
-                                ForEach(store.outboundTags, id: \.self) { tag in
-                                    Text(store.configuration.outboundDisplayName(for: tag)).tag(DefaultRoute.outbound(tag))
-                                }
-                                Text("Только этот Mac").tag(DefaultRoute.localOnly)
-                                Text("Без сети").tag(DefaultRoute.block)
-                            }
-                            Button(role: .destructive) { store.removeChildCommandChoice(choice) } label: {
-                                Image(systemName: "trash")
-                            }.buttonStyle(.borderless)
-                        }
-                        .controlSize(.small)
-                    }
-                }
+                    .help("On uses routes saved for this parent. Off uses routes from the shared list.")
+                childCommandChoicesView(parentID: application.id, promptsEnabled: application.askChildCommands)
             }
 
         }
         .padding(10)
         .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func childCommandChoicesView(parentID: UUID, promptsEnabled: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            if promptsEnabled {
+                Text("At the first IPv4 connection of an unknown child process, ipFeat asks for its route and saves the answer.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            ForEach(store.configuration.childCommandChoices
+                .filter { $0.applicationID == parentID }
+                .sorted { URL(fileURLWithPath: $0.executablePath).lastPathComponent.localizedStandardCompare(
+                    URL(fileURLWithPath: $1.executablePath).lastPathComponent) == .orderedAscending }) { choice in
+                HStack {
+                    Text(URL(fileURLWithPath: choice.executablePath).lastPathComponent)
+                        .font(.caption.monospaced())
+                    Picker("Route", selection: Binding(
+                        get: { store.configuration.childCommandChoices.first(where: { $0.id == choice.id })?.route ?? choice.route },
+                        set: { store.saveChildCommandChoice(applicationID: parentID,
+                                                             executablePath: choice.executablePath, route: $0) }
+                    )) {
+                        ForEach(store.outboundTags, id: \.self) { tag in
+                            Text(store.configuration.outboundDisplayName(for: tag)).tag(DefaultRoute.outbound(tag))
+                        }
+                        if choice.route == .outbound(SingBoxConfigurationGenerator.localDirectTag) {
+                            Text("Direct local route").tag(choice.route)
+                        }
+                        Text("This Mac only").tag(DefaultRoute.localOnly)
+                        Text("No network").tag(DefaultRoute.block)
+                    }
+                    if (LocalSingBoxPatch.activeRevision ?? LocalSingBoxPatch.latestRevision) < 20 {
+                        Toggle("Local networks", isOn: Binding(
+                            get: { store.configuration.childCommandChoices.first(where: { $0.id == choice.id })?.allowLocalNetwork ?? true },
+                            set: { store.saveChildCommandChoice(applicationID: parentID,
+                                                                 executablePath: choice.executablePath,
+                                                                 route: choice.route, allowLocalNetwork: $0) }
+                        ))
+                        .controlSize(.small)
+                    }
+                    Button(role: .destructive) { store.removeChildCommandChoice(choice) } label: {
+                        Image(systemName: "trash")
+                    }.buttonStyle(.borderless)
+                }
+                .controlSize(.small)
+            }
+        }
     }
 
     private func chooseApplications(toGroup groupID: UUID?) {

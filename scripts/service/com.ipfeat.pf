@@ -1,11 +1,6 @@
-# Only sing-box's dedicated service group may create physical connections.
-# Other local traffic must leave through the ipFeat TUN, regardless of UID.
-# Local connections need both directions on lo0, regardless of socket owner.
+# Rendered after the managed TUN is ready. Redirect on-link user traffic
+# so sing-box can apply the app or group policy.
 pass quick on lo0 all
-# The engine opens proxy and direct sockets on the physical interface.
-pass out quick on ! utun100 inet proto { tcp udp } all group _ipfeat_engine
-# Connected LAN routes take precedence over the TUN default route on macOS.
-# Send private IPv4 traffic into sing-box so per-application rules decide it.
-pass out quick on ! utun100 route-to (utun100 172.19.0.1) inet proto { tcp udp } from any to { 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 }
-pass out quick on utun100 all
-block drop out quick all
+# On-link IPv4 routes take precedence over the TUN's auto routes.
+pass out quick on ! __TUN_INTERFACE__ route-to (__TUN_INTERFACE__ 172.19.0.1) inet proto { tcp udp } from any to { 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 } user >= 500
+pass out quick on __TUN_INTERFACE__ all user >= 500

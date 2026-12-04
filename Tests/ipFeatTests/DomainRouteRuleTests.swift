@@ -14,7 +14,7 @@ final class DomainRouteRuleTests: XCTestCase {
         XCTAssertThrowsError(try DomainRouteRule(pattern: "https://example.com/page", outboundTag: "direct").matchFields())
     }
 
-    func testGlobalRulesStayLiveAndPrecedeApplicationRoutes() throws {
+    func testGlobalRulesStayLiveAfterApplicationProfiles() throws {
         var configuration = RoutingConfiguration(mainConfigurationJSON: main)
         let proxyProfile = RoutingProfile(name: "Proxy", outboundTag: "proxy")
         let blockedProfile = RoutingProfile.block
@@ -40,22 +40,49 @@ final class DomainRouteRuleTests: XCTestCase {
             if rule["process_path_regex"] != nil { return true }
             return (rule["rules"] as? [[String: Any]] ?? []).contains(where: hasProcessCondition)
         }
+        func hasDomainSuffix(_ suffix: String, rule: [String: Any]) -> Bool {
+            if (rule["domain_suffix"] as? [String])?.contains(suffix) == true { return true }
+            return (rule["rules"] as? [[String: Any]] ?? []).contains { hasDomainSuffix(suffix, rule: $0) }
+        }
         XCTAssertTrue(rules.contains { $0["action"] as? String == "sniff" })
-        XCTAssertTrue(rules.contains { ($0["domain_suffix"] as? [String]) == [".com"]
+        XCTAssertTrue(rules.contains { hasDomainSuffix(".com", rule: $0)
             && $0["outbound"] as? String == "direct" })
-        let domainIndex = try XCTUnwrap(rules.firstIndex { ($0["domain_suffix"] as? [String]) == [".com"] })
+        let domainIndex = try XCTUnwrap(rules.firstIndex { hasDomainSuffix(".com", rule: $0) })
+        let privateExclusion = try XCTUnwrap((rules[domainIndex]["rules"] as? [[String: Any]])?.first {
+            ($0["ip_cidr"] as? [String])?.contains("192.168.0.0/16") == true
+        })
+        XCTAssertEqual(privateExclusion["invert"] as? Bool, true)
         let blockIndex = try XCTUnwrap(rules.firstIndex { $0["action"] as? String == "reject"
             && hasProcessCondition($0) })
         let appIndex = try XCTUnwrap(rules.firstIndex { hasProcessCondition($0)
             && $0["outbound"] as? String == "proxy" })
-        XCTAssertLessThan(blockIndex, domainIndex)
-        XCTAssertLessThan(domainIndex, appIndex)
+        XCTAssertLessThan(blockIndex, appIndex)
+        XCTAssertLessThan(appIndex, domainIndex)
         XCTAssertEqual(policy["prompt_bypass_domain_suffixes"] as? [String], [".com", ".blabla.eu"])
         let base = try XCTUnwrap(JSONSerialization.jsonObject(with: live.base) as? [String: Any])
         let baseRules = (base["route"] as? [String: Any])?["rules"] as? [[String: Any]] ?? []
         XCTAssertFalse(baseRules.contains { $0["domain_suffix"] != nil })
         let decoded = try JSONDecoder().decode(RoutingConfiguration.self, from: JSONEncoder().encode(configuration))
         XCTAssertEqual(decoded.domainRules, configuration.domainRules)
+        if let binary = ProcessInfo.processInfo.environment["IPFEAT_PATCHED_SING_BOX"] {
+            let baseURL = FileManager.default.temporaryDirectory.appendingPathComponent("ipfeat-domain-base-\(UUID()).json")
+            let policyURL = FileManager.default.temporaryDirectory.appendingPathComponent("ipfeat-domain-policy-\(UUID()).json")
+            defer {
+                try? FileManager.default.removeItem(at: baseURL)
+                try? FileManager.default.removeItem(at: policyURL)
+            }
+            try live.base.write(to: baseURL)
+            try live.policy.write(to: policyURL)
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: binary)
+            process.arguments = ["check", "-c", baseURL.path, "--ipfeat-policy", policyURL.path]
+            let output = Pipe()
+            process.standardError = output
+            try process.run()
+            process.waitUntilExit()
+            XCTAssertEqual(process.terminationStatus, 0,
+                           String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self))
+        }
     }
 
     func testRemovingServerReassignsOrDisablesItsDomainRules() throws {

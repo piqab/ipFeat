@@ -3,7 +3,7 @@ import CryptoKit
 import Foundation
 
 struct ConfigurationBackup: Codable {
-    var version = 4
+    var version = 5
     var routing: RoutingConfiguration
     var sources: [IPSource]? = nil
     var checkInterval: Double? = nil
@@ -85,13 +85,19 @@ enum ConfigurationArchive {
               let backup = try? JSONDecoder().decode(ConfigurationBackup.self, from: plaintext) else {
             throw BackupError.wrongPasswordOrCorrupt
         }
-        guard (1...4).contains(backup.version) else { throw BackupError.unsupportedVersion }
         try validateContents(backup)
         return backup
     }
 
     static func validateContents(_ backup: ConfigurationBackup) throws {
-        guard (1...4).contains(backup.version) else { throw BackupError.unsupportedVersion }
+        guard (1...5).contains(backup.version) else { throw BackupError.unsupportedVersion }
+        let ipRoutes = backup.routing.savedIPRoutes
+        guard ipRoutes.count <= 4096,
+              Set(ipRoutes.map(\.id)).count == ipRoutes.count,
+              Set(ipRoutes.map(\.address)).count == ipRoutes.count,
+              ipRoutes.allSatisfy({ SavedIPRoute.isIPv4($0.address) }) else {
+            throw BackupError.incompleteArchive(AppLanguage.localized("Saved IP routes are invalid or duplicated"))
+        }
         if backup.version >= 4 {
             guard backup.trafficStats?.valid() == true else {
                 throw BackupError.incompleteArchive(AppLanguage.localized("Traffic statistics are missing or damaged"))

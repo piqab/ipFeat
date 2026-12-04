@@ -46,3 +46,57 @@ struct DomainRuleEditorView: View {
         .frame(width: 500)
     }
 }
+
+struct IPRouteEditorView: View {
+    let groups: [RoutingGroup]
+    let profiles: [RoutingProfile]
+    let onSave: (SavedIPRoute) throws -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var draft: SavedIPRoute
+    @State private var errorMessage: String?
+
+    init(route: SavedIPRoute, groups: [RoutingGroup], profiles: [RoutingProfile],
+         onSave: @escaping (SavedIPRoute) throws -> Void) {
+        self.groups = groups
+        self.profiles = profiles
+        self.onSave = onSave
+        _draft = State(initialValue: route)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("IP route").font(.title2.weight(.semibold))
+            TextField("IPv4 address", text: $draft.address, prompt: Text("192.0.2.1"))
+                .textFieldStyle(.roundedBorder)
+            Picker("Category", selection: $draft.groupID) {
+                ForEach(groups) { group in
+                    Text(group.displayName).tag(group.id)
+                }
+            }
+            Picker("Личный профиль", selection: $draft.profileID) {
+                Text("Group or default route").tag(UUID?.none)
+                ForEach(profiles) { profile in
+                    Text(profile.displayName).tag(Optional(profile.id))
+                }
+            }
+            Toggle("Enabled", isOn: $draft.enabled)
+            if let errorMessage {
+                Text(errorMessage).font(.caption).foregroundStyle(.red)
+            }
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                Button("Save") {
+                    do {
+                        try onSave(draft)
+                        dismiss()
+                    } catch { errorMessage = error.localizedDescription }
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 500)
+    }
+}

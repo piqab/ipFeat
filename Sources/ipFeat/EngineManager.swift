@@ -48,22 +48,30 @@ private struct EnginePolicyRecord: Codable {
 }
 
 enum LocalSingBoxPatch {
+    static let latestRevision = 25
     static let currentPath = "/Library/Application Support/ipFeat/engines/current"
     private static let engineDirectory = "/Library/Application Support/ipFeat/engines"
+
+    static let availableRevisions = 7...latestRevision
+
+    static func isNamedPatch(_ revision: Int) -> Bool {
+        let target = URL(fileURLWithPath: currentPath).resolvingSymlinksInPath().path
+        return target == namedPatchPath(revision)
+    }
+
+    private static func namedPatchPath(_ revision: Int) -> String {
+        let release = "1.14.4-ipfeat-\(revision)"
+        return "\(engineDirectory)/\(release)/sing-box-\(release)"
+    }
 
     static var activeRevision: Int? {
         guard (try? FileManager.default.destinationOfSymbolicLink(atPath: currentPath)) != nil,
               FileManager.default.isExecutableFile(atPath: currentPath) else { return nil }
         let target = URL(fileURLWithPath: currentPath).resolvingSymlinksInPath().path
-        if target == "\(engineDirectory)/1.14.4-ipfeat-8/sing-box" { return 8 }
-        if target == "\(engineDirectory)/1.14.4-ipfeat-7/sing-box" { return 7 }
-        if target == "\(engineDirectory)/1.14.4-ipfeat-6/sing-box" { return 6 }
-        if target == "\(engineDirectory)/1.14.4-ipfeat-5/sing-box" { return 5 }
-        if target == "\(engineDirectory)/1.14.4-ipfeat-4/sing-box" { return 4 }
-        if target == "\(engineDirectory)/1.14.4-ipfeat-3/sing-box" { return 3 }
-        if target == "\(engineDirectory)/1.14.4-ipfeat-2/sing-box" { return 2 }
-        if target == "\(engineDirectory)/1.14.4-ipfeat-1/sing-box" { return 1 }
-        return nil
+        return (1...latestRevision).first { revision in
+            target == namedPatchPath(revision) ||
+                target == "\(engineDirectory)/1.14.4-ipfeat-\(revision)/sing-box"
+        }
     }
 
     static var isActive: Bool { activeRevision != nil }
@@ -317,18 +325,29 @@ final class EngineManager: ObservableObject {
         message = result.success ? AppLanguage.localized("Предыдущая версия восстановлена") : result.output
     }
 
-    func installPatch() async {
-        guard !isInstalling, activePatchRevision != 8 else { return }
+    func installPatch(revision: Int) async {
+        guard !isInstalling else {
+            message = AppLanguage.localized("Операция с патчем уже выполняется")
+            return
+        }
+        guard LocalSingBoxPatch.availableRevisions.contains(revision) else { return }
         autoInstall = false
-        await switchPatch(mode: "--install")
+        await switchPatch(mode: "--install", revision: revision)
     }
 
     func removePatch() async {
-        guard !isInstalling, isPatched else { return }
+        guard !isInstalling else {
+            message = AppLanguage.localized("Операция с патчем уже выполняется")
+            return
+        }
+        guard isPatched else {
+            message = AppLanguage.localized("Патч ipFeat не установлен")
+            return
+        }
         await switchPatch(mode: "--remove")
     }
 
-    private func switchPatch(mode: String) async {
+    private func switchPatch(mode: String, revision: Int? = nil) async {
         guard let script = Bundle.main.resourceURL?.appendingPathComponent("scripts/install-patched-engine.sh"),
               FileManager.default.isExecutableFile(atPath: script.path) else {
             message = AppLanguage.localized("Установщик патча не включён в приложение")
@@ -337,12 +356,15 @@ final class EngineManager: ObservableObject {
         isInstalling = true
         message = AppLanguage.localized(mode == "--install" ? "Установка патча sing-box…" : "Возврат официального sing-box…")
         let path = script.path
+        let arguments = revision.map { "\(mode) \($0)" } ?? mode
         let result = await Task.detached(priority: .userInitiated) {
-            Self.runPrivileged(command: "/bin/zsh \(Self.shellQuote(path)) \(mode)")
+            Self.runPrivileged(command: "/bin/zsh \(Self.shellQuote(path)) \(arguments)")
         }.value
         isInstalling = false
         refreshLocalState()
-        message = result.success ? (mode == "--install" ? "ipFeat sing-box patch 1.14.4-8 installed" : "Official sing-box restored")
+        message = result.success
+            ? (revision.map { "ipFeat sing-box patch 1.14.4-\($0) installed" }
+               ?? "Official sing-box restored")
             : (result.output.isEmpty ? AppLanguage.localized("Операция отменена или завершилась ошибкой") : result.output)
     }
 

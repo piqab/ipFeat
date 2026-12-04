@@ -126,14 +126,13 @@
 "Внешний IP маршрута (программа выключена):" = "路由公网 IP（程序已禁用）：";
 "Route for an unlisted process" = "未登记进程的路由";
 "Child command route" = "子命令路由";
-"%@ opened a public IPv4 connection. Save a route for future launches or use it once." = "%@ 已连接公网 IPv4。可保存路由供以后启动时使用，也可仅本次使用。";
-"%@ opened a public IPv4 connection from %@%@. Choose its route." = "%@ 从 %@%@ 发起公网 IPv4 连接。请选择路由。";
 "an application" = "某个应用程序";
 " through %@" = "（经由 %@）";
 "No network" = "无网络";
 "Parent: %@" = "父进程：%@";
 "Click ? to ask the selected AI model what this process may be. Only the paths shown here are sent. AI never chooses the route." = "点击“?”向所选 AI 模型询问此进程的用途。只会发送此处显示的路径。AI 不会选择路由。";
 "Use default once" = "本次使用默认路由";
+"Use configured route" = "使用已配置的路由";
 "Use application route" = "使用应用程序路由";
 "Configure and select a model in Settings → AI." = "请在“设置 → AI”中配置并选择模型。";
 "Asking %@…" = "正在询问 %@…";
@@ -150,6 +149,24 @@
 "Установщик патча не включён в приложение" = "应用中未包含补丁安装程序";
 "Установка патча sing-box…" = "正在安装 sing-box 补丁…";
 "Возврат официального sing-box…" = "正在恢复官方 sing-box…";
+"Операция с патчем уже выполняется" = "补丁操作正在进行中";
+"Патч ipFeat не установлен" = "尚未安装 ipFeat 补丁";
+"Функции патча" = "补丁功能";
+"Запрашивать маршрут для локальных IPv4-подключений" = "为本地 IPv4 连接询问路由";
+"Local IPv4 connections use a direct route without a prompt. “Show for every connection” applies to public destinations; sing-box and ipFeat service traffic is excluded." = "本地 IPv4 连接直接路由，不显示提示。‘每个连接都提示’仅适用于公网目标；sing-box 和 ipFeat 的服务流量除外。";
+"Настройки применяются сразу без перезапуска службы. Локальные IPv4-соединения идут напрямую без запроса; режим каждого соединения действует для внешних адресов." = "设置会立即生效，无需重启服务。本地 IPv4 连接直接路由，不显示提示；逐连接提示仅适用于公网目标。";
+"Контролировать соединения без определённого процесса" = "控制无法识别进程的连接";
+"Динамический маршрут локальной сети" = "动态本地网络路由";
+"Настройки применяются сразу к новым соединениям без перезапуска службы. Для неопределённого процесса выбранный в окне маршрут действует только на текущее соединение." = "设置会立即应用于新连接，无需重启服务。对于无法识别的进程，提示窗口中选择的路由仅用于当前连接。";
+"Patch 1.14.4-12 adds optional local and unidentified-process prompts." = "补丁 1.14.4-12 增加可选的本地连接和未识别进程询问。";
+"Patch 1.14.4-12 active · routing compatibility options are available." = "补丁 1.14.4-12 已启用 · 可使用路由兼容性选项。";
+"Patch 1.14.4-12 adds live routing compatibility options." = "补丁 1.14.4-12 增加实时路由兼容性选项。";
+"Service removed · PF cleanup required" = "服务已移除 · 需要清理 PF";
+"Persistent PF rules: %@" = "持久 PF 规则：%@";
+"present" = "存在";
+"absent" = "不存在";
+"Rules apply to every program before its normal route. A blocked program stays blocked. More specific domains win. Patch 1.14.4-12 can optionally prompt for local IPv4. Only IPv4 connections are routed." = "规则先于程序的常规路由应用。已阻止的程序仍被阻止。更具体的域名优先。补丁 1.14.4-12 可选择是否询问本地 IPv4。仅路由 IPv4 连接。";
+"At the first public IPv4 connection of an unlisted app, command or background process, a route prompt appears. Local and unidentified connection prompts are optional in sing-box settings. Requires patch 1.14.4-12." = "未列出的应用、命令或后台进程首次发起公共 IPv4 连接时会显示路由询问。本地连接和未识别进程连接的询问可在 sing-box 设置中单独启用。需要补丁 1.14.4-12。";
 "Операция отменена или завершилась ошибкой" = "操作已取消或失败";
 "Некорректный номер версии" = "版本号无效";
 "Автообновление включено; проверка в течение 5 минут" = "已启用自动更新；将在 5 分钟内检查";
@@ -181,7 +198,6 @@
 "Add several cloud or local models and select the one used by the ? button in a route prompt. AI only explains the process; you choose the route." = "可添加多个云端或本地模型，并选择路由询问窗口中“?”按钮使用的模型。AI 只解释进程用途；路由由您选择。";
 "Ask AI what this process may be" = "询问 AI 此进程的用途";
 "Ask for a route for unlisted processes" = "询问未列出进程的路径";
-"At the first public IPv4 connection of an unlisted app, command or background process. Save route adds a permanent rule in Programs → Saved from route prompts; Use once applies only to this launch. Requires patch 1.14.4-8. After 20 seconds without an answer, the first connection is blocked; the window stays open for later connections." = "未列出的应用、命令或后台进程首次连接公网 IPv4 时询问路由。“保存路由”会在“程序 → 从路由询问窗口保存”中添加永久规则；“仅本次使用”只对本次启动有效。需要补丁 1.14.4-8。20 秒内未选择时，首次连接会被阻止，但窗口会保持打开以处理后续连接。";
 "Block public internet" = "阻止公网访问";
 "Category" = "类别";
 "DNS A-запись домена должна вести на публичный IPv4 VPS. Откройте на VPS порты 80 и 443 для получения сертификата ACME; для Hysteria2 откройте также выбранный UDP-порт." = "域名的 DNS A 记录必须指向 VPS 的公网 IPv4。为获取 ACME 证书，请在 VPS 上开放 80 和 443 端口；使用 Hysteria2 时，还需开放所选 UDP 端口。";
@@ -360,7 +376,6 @@
 "Add domain rule" = "添加域名规则";
 "Search domains" = "搜索域名";
 "For example: *.com → direct, *.blabla.eu → proxy" = "例如：*.com → direct，*.blabla.eu → proxy";
-"Rules apply to every program before its normal route. A blocked program stays blocked. More specific domains win. Install patch 1.14.4-8 to skip process prompts for matching domains. Only IPv4 connections are routed." = "规则先于应用的常规路由应用于所有程序。已阻止的程序仍被阻止。更具体的域名优先。安装补丁 1.14.4-8 后，匹配域名不会触发进程路由询问。仅路由 IPv4 连接。";
 "Domain route" = "域名路由";
 "Use an exact name such as example.com or a subdomain mask such as *.example.com. The mask does not include example.com itself." = "输入精确域名（如 example.com）或子域名掩码（如 *.example.com）。掩码不包含 example.com 本身。";
 "Enabled" = "已启用";
@@ -402,7 +417,7 @@
 "not loaded" = "未加载";
 "Supervisor PID: %@" = "管理服务 PID：%@";
 "Managed sing-box PID: %@" = "ipFeat sing-box PID：%@";
-"utun100: %@" = "utun100：%@";
+"TUN: %@" = "TUN：%@";
 "not found" = "未找到";
 "ready" = "就绪";
 "missing" = "缺失";
@@ -459,3 +474,60 @@
 "Period upload ↑" = "本期上传 ↑";
 "Route A–Z" = "路由 A–Z";
 "Route Z–A" = "路由 Z–A";
+"Ask for child process routes" = "询问子进程路由";
+"Individual routes" = "独立路由";
+"Each member keeps its own route." = "每个成员保留自己的路由。";
+"The group route applies to every member." = "分组路由适用于所有成员。";
+"Allow local networks directly" = "允许直接访问本地网络";
+"Local networks" = "本地网络";
+"Block other traffic" = "阻止其他流量";
+"%@ opened an IPv4 connection. Choose a route and whether to allow local networks." = "%@ 发起了 IPv4 连接。请选择路由以及是否允许本地网络访问。";
+"%@ opened an IPv4 connection from %@%@. Choose its route." = "%@ 从 %@%@ 发起了 IPv4 连接。请选择路由。";
+"At the first IPv4 connection of an unknown child process, ipFeat asks for its route and saves the answer." = "未知子进程首次发起 IPv4 连接时，ipFeat 会询问并保存所选路由。";
+"Rules apply to every program before its normal route. A blocked program stays blocked. More specific domains win. Install patch 1.14.4-10 for process prompts on local IPv4. Only IPv4 connections are routed." = "规则先于程序的常规路由应用。已阻止的程序仍被阻止。更具体的域名优先。安装补丁 1.14.4-10 后，本地 IPv4 连接也会触发进程询问。仅路由 IPv4 连接。";
+"At the first IPv4 connection of an unlisted app, command or background process, including local networks. Save route adds a permanent rule; Use once applies only to this launch. Requires patch 1.14.4-10. After 20 seconds without an answer, the connection is blocked; the window stays open for later connections." = "未列出的应用、命令或后台进程首次发起 IPv4 连接时会询问路由，包括本地网络。保存路由会创建永久规则；仅本次使用只对当前进程有效。需要补丁 1.14.4-10。20 秒内未回答则阻止该连接，窗口会保持打开。";
+"Patch 1.14.4-10 prompts for every unlisted IPv4 process and selects local interfaces dynamically." = "补丁 1.14.4-10 会询问每个未列出的 IPv4 进程，并动态选择本地接口。";
+"Patch 1.14.4-10 active · local access and traffic counters are available." = "补丁 1.14.4-10 已启用 · 可使用本地网络访问和流量统计。";
+"Patch 1.14.4-10 adds live rules, IPv4 prompts and dynamic local access." = "补丁 1.14.4-10 增加实时规则、IPv4 询问和动态本地网络访问。";
+"Uses the application's existing local network permission" = "使用该应用现有的本地网络访问权限";
+"Unidentified process" = "未识别的进程";
+"Route for a local connection" = "本地连接路由";
+"Unidentified IPv4 connection" = "未识别的 IPv4 连接";
+"Unknown destination" = "未知目标";
+"macOS did not identify the owning process. Choose a route for this connection only." = "macOS 无法识别此连接所属的进程。请仅为此连接选择路由。";
+"The process could not be verified. This choice applies only to this connection; no permanent rule can be saved." = "无法验证进程。此选择仅适用于当前连接，不能保存为永久规则。";
+
+"Патч ipFeat" = "ipFeat 补丁";
+"Применить патч" = "应用补丁";
+"Установленный патч: 1.14.4-%lld" = "已安装补丁：1.14.4-%lld";
+
+"Save route for IP" = "保存此 IP 的路由";
+"The saved route applies to this IP on every port when macOS cannot identify the process." = "当 macOS 无法识别进程时，保存的路由适用于此 IP 的所有端口。";
+"Saving IP routes requires ipFeat patch 21 or later." = "保存 IP 路由需要 ipFeat 补丁 21 或更新版本。";
+"macOS did not identify the owning process. Choose a route for the destination." = "macOS 未识别此连接的进程。请选择目标地址的路由。";
+"Saved IP routes are invalid or duplicated" = "保存的 IP 路由无效或重复";
+"Saved IP routes: %ld" = "已保存的 IP 路由：%ld";
+
+"The group route applies to apps and IPs without a personal profile." = "分组路由适用于未设置个人配置的应用和 IP。";
+"The saved route applies to all connections to this IP on every port." = "保存的路由适用于与此 IP 的所有连接和端口。";
+
+"Direct local route" = "直连本地网络";
+"%@ from %@ opened a local connection to %@. Saving sets the route for this command when launched from the same application." = "%@（来自 %@）打开了到 %@ 的本地连接。保存后，从同一应用启动该命令时将使用此路由。";
+"“Show for every connection” applies to public destinations. Local child commands can request a route with patch 23. sing-box and ipFeat service traffic is excluded." = "“每次连接都显示”适用于公网地址。补丁 23 也允许子命令请求本地路由。sing-box 和 ipFeat 的服务流量除外。";
+"Settings take effect immediately. Per-connection prompts apply to public destinations. Patch 23 also supports local prompts for child commands." = "设置立即生效。逐连接提示适用于公网地址。补丁 23 也支持子命令的本地连接提示。";
+
+"%@ from %@ connected to %@. Saving adds this command to the shared list." = "%2$@ 启动的 %1$@ 连接到 %3$@。保存后，此命令将添加到共享列表。";
+"On uses routes saved for this parent. Off uses routes from the shared list." = "开启时使用为此父进程保存的路由，关闭时使用共享列表的路由。";
+
+"%@ · Window %ld of %ld" = "%@ · 窗口 %ld / %ld";
+"IP routes" = "IP 路由";
+"IP route" = "IP 路由";
+"Add IP route" = "添加 IP 路由";
+"Search IP addresses" = "搜索 IP 地址";
+"No saved IP routes" = "没有已保存的 IP 路由";
+"No matching IP addresses" = "没有匹配的 IP 地址";
+"IPv4 address" = "IPv4 地址";
+"Group or default route" = "分组或默认路由";
+"Enter an exact IPv4 address." = "请输入确切的 IPv4 地址。";
+"This IPv4 address already has a route." = "此 IPv4 地址已有路由。";
+"Group not found" = "找不到分组";

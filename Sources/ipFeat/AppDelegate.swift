@@ -8,6 +8,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var statusItem: NSStatusItem?
     private let statusPopover = NSPopover()
     private var settingsWindow: NSWindow?
+    private var lastPromptFailure: (message: String, date: Date)?
+    private var promptFailureLogOffset: UInt64 = 0
+    private var promptFailureLogTimer: Timer?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -16,7 +19,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         childRoutePromptServer.onPromptVisibilityChanged = { [weak self] in
             self?.updateActivationPolicy()
         }
+        childRoutePromptServer.onFailure = { [weak self] message in
+            self?.showPromptChannelFailure(message)
+        }
         childRoutePromptServer.start()
+        startPromptFailureLogMonitoring()
         let hasEngine = [
             "/Library/Application Support/ipFeat/engines/current",
             "/opt/homebrew/bin/sing-box", "/usr/local/bin/sing-box"
@@ -27,6 +34,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         routingStore.stopNetworkTopologyMonitoring()
         childRoutePromptServer.stop()
+        promptFailureLogTimer?.invalidate()
+        promptFailureLogTimer = nil
     }
 
     private func createStatusItem() {
@@ -138,5 +147,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         showSettings(initialTab: 0)
         return true
+    }
+
+    private func showPromptChannelFailure(_ message: String) {
+        if let lastPromptFailure, lastPromptFailure.message == message,
+           Date().timeIntervalSince(lastPromptFailure.date) < 10 { return }
+        lastPromptFailure = (message, Date())
+        NSApp.setActivationPolicy(.regular)
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.alertStyle = .critical
+        alert.messageText = AppLanguage.localized("Route request unavailable")
+        alert.informativeText = message
+        alert.addButton(withTitle: AppLanguage.localized("OK"))
+        alert.runModal()
+        updateActivationPolicy()
+    }
+
+    private func startPromptFailureLogMonitoring() {
+        let logURL = URL(fileURLWithPath: "/Library/Logs/ipFeat/network.log")
+        promptFailureLogOffset = (try? logURL.resourceValues(forKeys: [.fileSizeKey]).fileSize)
+            .map(UInt64.init) ?? 0
+        promptFailureLogTimer?.invalidate()
+        promptFailureLogTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.checkPromptFailureLog() }
+        }
+    }
+
+    private func checkPromptFailureLog() {
+        let logURL = URL(fileURLWithPath: "/Library/Logs/ipFeat/network.log")
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: logURL.path),
+              let fileSize = (attributes[.size] as? NSNumber)?.uint64Value else { return }
+        if fileSize < promptFailureLogOffset { promptFailureLogOffset = 0 }
+        guard fileSize > promptFailureLogOffset,
+              let handle = try? FileHandle(forReadingFrom: logURL) else { return }
+        defer { try? handle.close() }
+        do {
+            try handle.seek(toOffset: promptFailureLogOffset)
+            let data = try handle.read(upToCount: Int(min(fileSize - promptFailureLogOffset, 64 * 1024))) ?? Data()
+            promptFailureLogOffset += UInt64(data.count)
+            guard let text = String(data: data, encoding: .utf8) else { return }
+            let markers = ["ipFeat prompt unavailable:", "process DNS packet", "connection: open connection",
+                           "connection: listen packet connection", "is not supported by outbound"]
+            for line in text.split(whereSeparator: \.isNewline).reversed() where line.contains("ERROR") {
+                if let marker = markers.compactMap({ line.range(of: $0) }).first {
+                    routingStore.reportNetworkDiagnostic(String(line[marker.lowerBound...]))
+                    break
+                }
+            }
+        } catch {
+            promptFailureLogOffset = fileSize
+        }
     }
 }

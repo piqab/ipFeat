@@ -26,6 +26,7 @@ final class NewServerConfigurationTests: XCTestCase {
             XCTAssertEqual((server["inbounds"] as? [[String: Any]])?.first?["type"] as? String, name)
             XCTAssertEqual(client["type"] as? String, name)
             XCTAssertEqual(client["server"] as? String, "203.0.113.10")
+            XCTAssertNil(client["network"])
             try NewServerConfiguration.validatePairing(
                 serverJSON: pair.serverConfigurationJSON, outboundJSON: pair.clientOutboundJSON,
                 serverIPv4: "203.0.113.10", port: 443,

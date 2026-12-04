@@ -106,7 +106,7 @@ enum NewServerConfiguration {
             ]
             outbound = [
                 "type": "vless", "tag": tag, "server": serverIPv4, "server_port": port,
-                "uuid": uuid, "flow": "xtls-rprx-vision", "network": "tcp",
+                "uuid": uuid, "flow": "xtls-rprx-vision",
                 "tls": ["enabled": true, "server_name": handshakeHost,
                         "reality": ["enabled": true, "public_key": publicKey, "short_id": shortID],
                         "utls": ["enabled": true, "fingerprint": "chrome"]]

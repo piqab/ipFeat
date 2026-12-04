@@ -11,6 +11,7 @@ final class RoutingStore: ObservableObject {
     @Published private(set) var interfaces: [NetworkInterfaceOption] = []
     @Published private(set) var outboundTags: [String] = []
     @Published private(set) var generatedConfigPath: String = ""
+    @Published private(set) var networkDiagnostic: String?
     @Published private(set) var validationMessage = "Добавьте профиль и программу"
     @Published private(set) var runtimeMessage = "Системная служба ещё не установлена"
     @Published private(set) var applicationActionMessage = ""
@@ -29,6 +30,7 @@ final class RoutingStore: ObservableObject {
         // Retire global terminal-command rules; app child choices and saved
         // process routes remain separate and continue to work.
         configuration.commands.removeAll()
+        configuration.ensureSavedProcessGroup()
         if let data = UserDefaults.standard.data(forKey: Self.historyKey),
            let saved = try? JSONDecoder().decode([ConfigurationRevision].self, from: data) {
             configurationHistory = saved
@@ -41,6 +43,9 @@ final class RoutingStore: ObservableObject {
         refreshInterfaces()
         migrateLegacyProfilesIfNeeded()
         configuration = ServerConfigurationCatalog.captureExistingOutbounds(configuration)
+        let previousJSON = configuration.mainConfigurationJSON
+        configuration = ServerConfigurationCatalog.removeTCPOnlyOutbounds(from: configuration)
+        recordConfigurationChange(from: previousJSON)
         refreshOutboundTags()
         synchronizeProfilesWithOutbounds()
         migrateLegacyWebKitProfileIfNeeded()
@@ -100,6 +105,44 @@ final class RoutingStore: ObservableObject {
         persistAndRegenerate()
     }
 
+    func setPromptLocalIPv4Connections(_ enabled: Bool) {
+        guard configuration.promptLocalIPv4Connections != enabled || !configuration.interceptionPromptConfigured else { return }
+        configuration.promptLocalIPv4Connections = enabled
+        configuration.interceptionPromptConfigured = true
+        persistAndRegenerate()
+    }
+
+    func setControlUnattributedConnections(_ enabled: Bool) {
+        guard configuration.controlUnattributedConnections != enabled || !configuration.interceptionPromptConfigured else { return }
+        configuration.controlUnattributedConnections = enabled
+        configuration.interceptionPromptConfigured = true
+        persistAndRegenerate()
+    }
+
+    func setAskUnknownProcesses(_ enabled: Bool) {
+        guard configuration.askUnknownProcesses != enabled || !configuration.interceptionPromptConfigured else { return }
+        configuration.askUnknownProcesses = enabled
+        configuration.interceptionPromptConfigured = true
+        persistAndRegenerate()
+    }
+
+    func setPromptEveryConnection(_ enabled: Bool) {
+        guard configuration.promptEveryConnection != enabled || !configuration.interceptionPromptConfigured else { return }
+        configuration.promptEveryConnection = enabled
+        configuration.interceptionPromptConfigured = true
+        persistAndRegenerate()
+    }
+
+    func completeInterceptionPromptSetup(askUnknown: Bool, promptLocal: Bool,
+                                         controlUnattributed: Bool, promptEvery: Bool) {
+        configuration.askUnknownProcesses = askUnknown
+        configuration.promptLocalIPv4Connections = promptLocal
+        configuration.controlUnattributedConnections = controlUnattributed
+        configuration.promptEveryConnection = promptEvery
+        configuration.interceptionPromptConfigured = true
+        persistAndRegenerate()
+    }
+
     var selectedDefaultRoute: DefaultRoute {
         SingBoxConfigurationGenerator.defaultRoute(for: configuration)
     }
@@ -128,12 +171,6 @@ final class RoutingStore: ObservableObject {
         persistAndRegenerate()
     }
 
-    func setAskUnknownProcesses(_ enabled: Bool) {
-        guard configuration.askUnknownProcesses != enabled else { return }
-        configuration.askUnknownProcesses = enabled
-        persistAndRegenerate()
-    }
-
     func addProfile() {
         configuration.profiles.append(RoutingProfile(name: AppLanguage.localized("Новый профиль"),
                                                      outboundTag: outboundTags.first ?? ""))
@@ -141,7 +178,8 @@ final class RoutingStore: ObservableObject {
     }
 
     @discardableResult
-    func applyMainConfigurationJSON(_ json: String) -> Bool {
+    func applyMainConfigurationJSON(_ sourceJSON: String) -> Bool {
+        let json = ServerConfigurationCatalog.configurationAllowingUDP(sourceJSON)
         var candidate = configuration
         candidate.mainConfigurationJSON = json
         candidate.usesManagedServerConfiguration = false
@@ -233,7 +271,8 @@ final class RoutingStore: ObservableObject {
             throw RoutingConfigurationError.invalidMainConfiguration("Client outbound tag does not match this connection")
         }
         var candidate = configuration
-        candidate.clientConnections[index].outboundJSON = String(decoding: data, as: UTF8.self)
+        candidate.clientConnections[index].outboundJSON =
+            ServerConfigurationCatalog.outboundAllowingUDP(String(decoding: data, as: UTF8.self))
         if candidate.usesManagedServerConfiguration {
             candidate.mainConfigurationJSON = try ServerConfigurationCatalog.managedJSON(for: candidate)
             let generated = try SingBoxConfigurationGenerator.data(for: candidate, localNetworks: connectedIPv4Networks)
@@ -263,8 +302,9 @@ final class RoutingStore: ObservableObject {
         }
     }
 
-    func registerClientConnection(_ connection: ClientConnection, outboundJSON: String,
+    func registerClientConnection(_ connection: ClientConnection, outboundJSON sourceJSON: String,
                                   serverConfiguration: String) throws {
+        let outboundJSON = ServerConfigurationCatalog.outboundAllowingUDP(sourceJSON)
         guard let data = outboundJSON.data(using: .utf8),
               let outbound = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               (outbound["tag"] as? String) == connection.outboundTag,
@@ -428,12 +468,18 @@ final class RoutingStore: ObservableObject {
     func restoreConfiguration(_ restored: RoutingConfiguration, history: [ConfigurationRevision]) throws -> [String] {
         var prepared = Self.prepareRestoredConfiguration(restored)
         prepared.configuration = ServerConfigurationCatalog.captureExistingOutbounds(prepared.configuration)
+        prepared.configuration = ServerConfigurationCatalog.removeTCPOnlyOutbounds(from: prepared.configuration)
         if prepared.configuration.usesManagedServerConfiguration {
             prepared.configuration.mainConfigurationJSON = try ServerConfigurationCatalog.managedJSON(for: prepared.configuration)
         }
         let tags = try SingBoxConfigurationGenerator.outboundTags(in: prepared.configuration.mainConfigurationJSON)
         let generated = try SingBoxConfigurationGenerator.data(for: prepared.configuration, localNetworks: connectedIPv4Networks)
         if singBoxBinaryPath() != nil { try validateWithSingBox(generated) }
+        if isPatchedSingBox && !prepared.configuration.savedIPRoutes.isEmpty {
+            let live = try SingBoxConfigurationGenerator.liveConfiguration(for: prepared.configuration,
+                                                                            localNetworks: connectedIPv4Networks)
+            try validateWithSingBox(live.base, policy: live.policy)
+        }
         configuration = prepared.configuration
         outboundTags = tags
         synchronizeProfilesWithOutbounds()
@@ -452,6 +498,7 @@ final class RoutingStore: ObservableObject {
     static func prepareRestoredConfiguration(_ original: RoutingConfiguration) -> (configuration: RoutingConfiguration, missingApplications: [String]) {
         var restored = original
         restored.commands.removeAll()
+        restored.ensureSavedProcessGroup()
         var missing: [String] = []
         for index in restored.clientConnections.indices {
             restored.clientConnections[index].installationVerified = nil
@@ -537,6 +584,9 @@ final class RoutingStore: ObservableObject {
         for index in configuration.applications.indices where configuration.applications[index].profileID == profile.id {
             configuration.applications[index].profileID = nil
         }
+        for index in configuration.savedIPRoutes.indices where configuration.savedIPRoutes[index].profileID == profile.id {
+            configuration.savedIPRoutes[index].profileID = nil
+        }
         persistAndRegenerate()
     }
 
@@ -547,18 +597,108 @@ final class RoutingStore: ObservableObject {
 
     func updateGroup(_ group: RoutingGroup) {
         guard let index = configuration.groups.firstIndex(where: { $0.id == group.id }) else { return }
-        configuration.groups[index] = group
+        var updated = group
+        if updated.id == RoutingConfiguration.savedProcessGroupID {
+            updated.usesIndividualRoutes = true
+            updated.profileID = nil
+        }
+        configuration.groups[index] = updated
         persistAndRegenerate()
     }
 
     func removeGroup(_ group: RoutingGroup) {
+        guard group.id != RoutingConfiguration.savedProcessGroupID else { return }
         configuration.groups.removeAll { $0.id == group.id }
         for index in configuration.applications.indices where configuration.applications[index].groupID == group.id {
             configuration.applications[index].groupID = nil
         }
         for index in configuration.savedProcessRoutes.indices where configuration.savedProcessRoutes[index].groupID == group.id {
-            configuration.savedProcessRoutes[index].groupID = nil
+            configuration.savedProcessRoutes[index].groupID = RoutingConfiguration.savedProcessGroupID
         }
+        for index in configuration.savedIPRoutes.indices where configuration.savedIPRoutes[index].groupID == group.id {
+            configuration.savedIPRoutes[index].groupID = RoutingConfiguration.savedProcessGroupID
+        }
+        persistAndRegenerate()
+    }
+
+    func savedIPRoute(for address: String) -> DefaultRoute? {
+        configuration.savedIPRoutes.first {
+            $0.address == address && $0.enabled
+                && configuration.effectiveProfileID(groupID: $0.groupID, profileID: $0.profileID) != nil
+        }
+            .map(configuration.effectiveRoute(for:))
+    }
+
+    func saveIPRoute(_ address: String, route: DefaultRoute) throws {
+        guard SavedIPRoute.isIPv4(address), (LocalSingBoxPatch.activeRevision ?? 0) >= 21 else {
+            throw RoutingConfigurationError.invalidMainConfiguration(AppLanguage.localized("Saving IP routes requires ipFeat patch 21 or later."))
+        }
+        let profile: RoutingProfile?
+        switch route {
+        case .outbound(let tag): profile = configuration.profiles.first { $0.kind == .outbound && $0.outboundTag == tag }
+        case .block: profile = .block
+        case .localOnly: profile = .localOnly
+        }
+        guard let profile else {
+            throw RoutingConfigurationError.invalidMainConfiguration("Выбранный маршрут недоступен")
+        }
+        var entry = configuration.savedIPRoutes.first { $0.address == address } ?? SavedIPRoute(address: address)
+        entry.profileID = profile.id
+        entry.enabled = true
+        let candidate = try configurationSavingIPRoute(entry)
+        let live = try SingBoxConfigurationGenerator.liveConfiguration(for: candidate, localNetworks: connectedIPv4Networks)
+        try validateWithSingBox(live.base, policy: live.policy)
+        let directory = try applicationSupportDirectory()
+        try writeIfChanged(live.policy, to: directory.appendingPathComponent("sing-box-policy.json"))
+        configuration = candidate
+        persist()
+    }
+
+    func saveSavedIPRoute(_ entry: SavedIPRoute) throws {
+        let candidate = try configurationSavingIPRoute(entry)
+        let previous = configuration
+        configuration = candidate
+        guard regenerateConfiguration() else {
+            let message = validationMessage
+            configuration = previous
+            regenerateConfiguration()
+            throw RoutingConfigurationError.invalidMainConfiguration(message)
+        }
+        persist()
+    }
+
+    func setSavedIPRouteEnabled(_ id: UUID, enabled: Bool) throws {
+        guard var entry = configuration.savedIPRoutes.first(where: { $0.id == id }) else { return }
+        entry.enabled = enabled
+        try saveSavedIPRoute(entry)
+    }
+
+    private func configurationSavingIPRoute(_ entry: SavedIPRoute) throws -> RoutingConfiguration {
+        var updated = entry
+        updated.address = entry.address.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard SavedIPRoute.isIPv4(updated.address) else {
+            throw RoutingConfigurationError.invalidMainConfiguration(AppLanguage.localized("Enter an exact IPv4 address."))
+        }
+        guard configuration.groups.contains(where: { $0.id == updated.groupID }) else {
+            throw RoutingConfigurationError.invalidMainConfiguration(AppLanguage.localized("Group not found"))
+        }
+        if let profileID = updated.profileID, !configuration.profiles.contains(where: { $0.id == profileID }) {
+            throw RoutingConfigurationError.missingProfile(updated.address)
+        }
+        guard !configuration.savedIPRoutes.contains(where: { $0.id != updated.id && $0.address == updated.address }) else {
+            throw RoutingConfigurationError.invalidMainConfiguration(AppLanguage.localized("This IPv4 address already has a route."))
+        }
+        var candidate = configuration
+        if let index = candidate.savedIPRoutes.firstIndex(where: { $0.id == updated.id }) {
+            candidate.savedIPRoutes[index] = updated
+        } else {
+            candidate.savedIPRoutes.append(updated)
+        }
+        return candidate
+    }
+
+    func removeSavedIPRoute(_ id: UUID) {
+        configuration.savedIPRoutes.removeAll { $0.id == id }
         persistAndRegenerate()
     }
 
@@ -567,19 +707,41 @@ final class RoutingStore: ObservableObject {
             return ["Группа не найдена"]
         }
         let planned = Self.planApplicationImports(urls, existing: configuration.applications, groupID: groupID)
-        if !planned.applications.isEmpty {
-            configuration.applications.append(contentsOf: planned.applications)
+        let savedPaths = Set(configuration.savedProcessRoutes.map(\.executablePath))
+        let additions = planned.applications.filter { !savedPaths.contains($0.executablePath) }
+        let additionPaths = Set(additions.map {
+            URL(fileURLWithPath: $0.bundlePath).resolvingSymlinksInPath().path
+        })
+        let additionBundleIDs = Set(additions.compactMap(\.bundleIdentifier))
+        let replacementIDs = planned.replacementIDs.filter { id in
+            guard let existing = configuration.applications.first(where: { $0.id == id }) else { return false }
+            let path = URL(fileURLWithPath: existing.bundlePath).resolvingSymlinksInPath().path
+            return additionPaths.contains(path) || existing.bundleIdentifier.map(additionBundleIDs.contains) == true
+        }
+        if !replacementIDs.isEmpty {
+            configuration.applications.removeAll { replacementIDs.contains($0.id) }
+            configuration.childCommandChoices.removeAll { replacementIDs.contains($0.applicationID) }
+            configuration.redirects.removeAll { $0.applicationID.map(replacementIDs.contains) == true }
+        }
+        if !additions.isEmpty {
+            configuration.applications.append(contentsOf: additions)
+        }
+        if !replacementIDs.isEmpty || !additions.isEmpty {
             persistAndRegenerate()
         }
-        return planned.errors
+        return planned.errors + planned.applications.filter { savedPaths.contains($0.executablePath) }
+            .map { "\($0.name): a saved process route already exists" }
     }
 
     static func planApplicationImports(
         _ urls: [URL], existing: [RoutedApplication], groupID: UUID?
-    ) -> (applications: [RoutedApplication], errors: [String]) {
+    ) -> (applications: [RoutedApplication], replacementIDs: Set<UUID>, errors: [String]) {
         var errors: [String] = []
         var additions: [RoutedApplication] = []
-        var knownPaths = Set(existing.map { URL(fileURLWithPath: $0.bundlePath).resolvingSymlinksInPath().path })
+        var replacementIDs: Set<UUID> = []
+        var knownPaths = Set(existing.filter(\.enabled).map {
+            URL(fileURLWithPath: $0.bundlePath).resolvingSymlinksInPath().path
+        })
         for url in urls {
             let standardizedPath = url.standardizedFileURL.path
             guard url.pathExtension.lowercased() == "app",
@@ -595,6 +757,11 @@ final class RoutingStore: ObservableObject {
                 || (bundleID == Self.selfBundleIdentifier && (existing + additions).contains { $0.bundleIdentifier == Self.selfBundleIdentifier }) {
                 continue
             }
+            replacementIDs.formUnion(existing.filter { application in
+                guard !application.enabled, application.bundleIdentifier != Self.selfBundleIdentifier else { return false }
+                let existingPath = URL(fileURLWithPath: application.bundlePath).resolvingSymlinksInPath().path
+                return existingPath == canonicalPath || (bundleID != nil && application.bundleIdentifier == bundleID)
+            }.map(\.id))
             knownPaths.insert(canonicalPath)
             additions.append(RoutedApplication(
                 id: UUID(),
@@ -611,7 +778,7 @@ final class RoutingStore: ObservableObject {
                 askChildCommands: true
             ))
         }
-        return (additions, errors)
+        return (additions, replacementIDs, errors)
     }
 
     func updateApplication(_ application: RoutedApplication) {
@@ -631,18 +798,15 @@ final class RoutingStore: ObservableObject {
         persistAndRegenerate()
     }
 
-    func saveChildCommandChoice(applicationID: UUID, executablePath: String, route: DefaultRoute) {
-        guard configuration.applications.contains(where: { $0.id == applicationID && $0.askChildCommands }) else { return }
-        let path = URL(fileURLWithPath: executablePath).standardizedFileURL.path
-        guard path.hasPrefix("/"), !path.contains("\n") else { return }
-        if let index = configuration.childCommandChoices.firstIndex(where: {
-            $0.applicationID == applicationID && $0.executablePath == path
-        }) {
-            configuration.childCommandChoices[index].route = route
-        } else {
-            configuration.childCommandChoices.append(ChildCommandChoice(applicationID: applicationID,
-                                                                        executablePath: path, route: route))
-        }
+    func saveChildCommandChoice(applicationID: UUID, executablePath: String, route: DefaultRoute,
+                                allowLocalNetwork: Bool? = nil) {
+        let path = URL(fileURLWithPath: executablePath).standardizedFileURL.resolvingSymlinksInPath().path
+        guard let index = configuration.childCommandChoices.firstIndex(where: {
+            $0.applicationID == applicationID &&
+                URL(fileURLWithPath: $0.executablePath).standardizedFileURL.resolvingSymlinksInPath().path == path
+        }) else { return }
+        configuration.childCommandChoices[index].route = route
+        if let allowLocalNetwork { configuration.childCommandChoices[index].allowLocalNetwork = allowLocalNetwork }
         persistAndRegenerate()
     }
 
@@ -651,15 +815,85 @@ final class RoutingStore: ObservableObject {
         persistAndRegenerate()
     }
 
-    func saveProcessRoute(executablePath: String, route: DefaultRoute) {
+    static func updateExistingPromptProcess(in configuration: inout RoutingConfiguration,
+                                            path: String, route: DefaultRoute,
+                                            allowLocalNetwork: Bool) -> Bool {
+        guard let index = configuration.savedProcessRoutes.firstIndex(where: {
+            URL(fileURLWithPath: $0.executablePath).standardizedFileURL.resolvingSymlinksInPath().path == path
+        }) else { return false }
+        configuration.savedProcessRoutes[index].route = route
+        configuration.savedProcessRoutes[index].enabled = true
+        configuration.savedProcessRoutes[index].allowLocalNetwork = allowLocalNetwork
+        configuration.savedProcessRoutes[index].groupID = RoutingConfiguration.savedProcessGroupID
+        return true
+    }
+
+    func savePromptRoute(applicationID: UUID?, executablePath: String, route: DefaultRoute,
+                         allowLocalNetwork: Bool, forceSharedProcess: Bool = false) throws {
+        let previous = configuration
+        let path = URL(fileURLWithPath: executablePath).standardizedFileURL.path
+        guard path.hasPrefix("/"), !path.contains("\n") else {
+            throw RoutingConfigurationError.invalidMainConfiguration("Некорректный путь процесса")
+        }
+        do {
+            if let applicationID {
+                guard configuration.applications.contains(where: { $0.id == applicationID && $0.askChildCommands }) ||
+                        configuration.savedProcessRoutes.contains(where: { $0.id == applicationID && $0.askChildCommands }) else {
+                    throw RoutingConfigurationError.invalidMainConfiguration("Родительская программа больше недоступна")
+                }
+                if let index = configuration.childCommandChoices.firstIndex(where: { $0.applicationID == applicationID && $0.executablePath == path }) {
+                    configuration.childCommandChoices[index].route = route
+                    configuration.childCommandChoices[index].allowLocalNetwork = allowLocalNetwork
+                } else {
+                    configuration.childCommandChoices.append(ChildCommandChoice(applicationID: applicationID, executablePath: path, route: route, allowLocalNetwork: allowLocalNetwork))
+                }
+            } else if !forceSharedProcess, let index = configuration.applications.firstIndex(where: {
+                URL(fileURLWithPath: $0.executablePath).standardizedFileURL.resolvingSymlinksInPath().path == path
+            }) {
+                let profile: RoutingProfile?
+                switch route {
+                case .outbound(let tag): profile = configuration.profiles.first { $0.kind == .outbound && $0.outboundTag == tag }
+                case .block: profile = configuration.profiles.first { $0.kind == .block }
+                case .localOnly: profile = configuration.profiles.first { $0.kind == .localOnly }
+                }
+                guard let profile else { throw RoutingConfigurationError.invalidMainConfiguration("Выбранный маршрут недоступен") }
+                configuration.applications[index].profileID = profile.id
+                configuration.applications[index].enabled = true
+                configuration.applications[index].allowLocalNetwork = allowLocalNetwork
+                configuration.applications[index].routeSavedFromPrompt = true
+            } else if Self.updateExistingPromptProcess(in: &configuration, path: path, route: route,
+                                                        allowLocalNetwork: allowLocalNetwork) {
+                // The shared group must not override the explicit prompt choice.
+            } else {
+                configuration.savedProcessRoutes.append(SavedProcessRoute(executablePath: path, route: route, groupID: RoutingConfiguration.savedProcessGroupID, allowLocalNetwork: allowLocalNetwork))
+            }
+            let data = try SingBoxConfigurationGenerator.data(for: configuration, localNetworks: connectedIPv4Networks)
+            let live = try SingBoxConfigurationGenerator.liveConfiguration(for: configuration, localNetworks: connectedIPv4Networks)
+            if singBoxBinaryPath() != nil { try validateWithSingBox(data) }
+            if isPatchedSingBox { try validateWithSingBox(live.base, policy: live.policy) }
+            let directory = try applicationSupportDirectory()
+            try writeIfChanged(live.base, to: directory.appendingPathComponent("sing-box-base.json"))
+            try writeGeneratedConfiguration(data)
+            try writeIfChanged(live.policy, to: directory.appendingPathComponent("sing-box-policy.json"))
+            persist()
+        } catch {
+            configuration = previous
+            throw error
+        }
+    }
+
+    func saveProcessRoute(executablePath: String, route: DefaultRoute, allowLocalNetwork: Bool? = nil) {
         let path = URL(fileURLWithPath: executablePath).standardizedFileURL.path
         guard path.hasPrefix("/"), !path.contains("\n"),
               !configuration.applications.contains(where: { $0.executablePath == path }) else { return }
         if let index = configuration.savedProcessRoutes.firstIndex(where: { $0.executablePath == path }) {
             configuration.savedProcessRoutes[index].route = route
             configuration.savedProcessRoutes[index].enabled = true
+            if let allowLocalNetwork { configuration.savedProcessRoutes[index].allowLocalNetwork = allowLocalNetwork }
         } else {
-            configuration.savedProcessRoutes.append(SavedProcessRoute(executablePath: path, route: route))
+            configuration.savedProcessRoutes.append(SavedProcessRoute(executablePath: path, route: route,
+                                                                       groupID: RoutingConfiguration.savedProcessGroupID,
+                                                                       allowLocalNetwork: allowLocalNetwork ?? true))
         }
         persistAndRegenerate()
     }
@@ -669,11 +903,12 @@ final class RoutingStore: ObservableObject {
         guard !ids.isEmpty else { return }
         if remove {
             configuration.savedProcessRoutes.removeAll { ids.contains($0.id) }
+            configuration.childCommandChoices.removeAll { ids.contains($0.applicationID) }
         } else {
             guard groupID == nil || configuration.groups.contains(where: { $0.id == groupID }) else { return }
             for index in configuration.savedProcessRoutes.indices where ids.contains(configuration.savedProcessRoutes[index].id) {
                 if let route { configuration.savedProcessRoutes[index].route = route }
-                else { configuration.savedProcessRoutes[index].groupID = groupID }
+                else { configuration.savedProcessRoutes[index].groupID = groupID ?? RoutingConfiguration.savedProcessGroupID }
             }
         }
         persistAndRegenerate()
@@ -683,6 +918,18 @@ final class RoutingStore: ObservableObject {
         guard let index = configuration.savedProcessRoutes.firstIndex(where: { $0.id == id }),
               !enabled || FileManager.default.isExecutableFile(atPath: configuration.savedProcessRoutes[index].executablePath) else { return }
         configuration.savedProcessRoutes[index].enabled = enabled
+        persistAndRegenerate()
+    }
+
+    func setProcessRouteChildPrompt(_ id: UUID, enabled: Bool) {
+        guard let index = configuration.savedProcessRoutes.firstIndex(where: { $0.id == id }) else { return }
+        configuration.savedProcessRoutes[index].askChildCommands = enabled
+        persistAndRegenerate()
+    }
+
+    func setProcessRouteLocalAccess(_ id: UUID, enabled: Bool) {
+        guard let index = configuration.savedProcessRoutes.firstIndex(where: { $0.id == id }) else { return }
+        configuration.savedProcessRoutes[index].allowLocalNetwork = enabled
         persistAndRegenerate()
     }
 
@@ -714,12 +961,13 @@ final class RoutingStore: ObservableObject {
             configuration.childCommandChoices.removeAll { removableApps.contains($0.applicationID) }
             configuration.redirects.removeAll { $0.applicationID.map(removableApps.contains) == true }
             configuration.savedProcessRoutes.removeAll { processRouteIDs.contains($0.id) }
+            configuration.childCommandChoices.removeAll { processRouteIDs.contains($0.applicationID) }
         } else {
             for index in configuration.applications.indices where applicationIDs.contains(configuration.applications[index].id) {
                 configuration.applications[index].groupID = groupID
             }
             for index in configuration.savedProcessRoutes.indices where processRouteIDs.contains(configuration.savedProcessRoutes[index].id) {
-                configuration.savedProcessRoutes[index].groupID = groupID
+                configuration.savedProcessRoutes[index].groupID = groupID ?? RoutingConfiguration.savedProcessGroupID
             }
         }
         persistAndRegenerate()
@@ -820,6 +1068,21 @@ final class RoutingStore: ObservableObject {
         } catch {
             runtimeMessage = error.localizedDescription
         }
+    }
+
+    func setDetailedNetworkLog(_ enabled: Bool) {
+        guard configuration.detailedNetworkLog != enabled else { return }
+        configuration.detailedNetworkLog = enabled
+        if regenerateConfiguration() {
+            persist()
+        } else {
+            configuration.detailedNetworkLog = !enabled
+        }
+    }
+
+    func reportNetworkDiagnostic(_ message: String) {
+        guard networkDiagnostic != message else { return }
+        networkDiagnostic = message
     }
 
     func reportRuntimeError(_ message: String) {
@@ -931,7 +1194,8 @@ final class RoutingStore: ObservableObject {
         }
     }
 
-    private func regenerateConfiguration() {
+    @discardableResult
+    func regenerateConfiguration() -> Bool {
         do {
             let data = try SingBoxConfigurationGenerator.data(for: configuration, localNetworks: connectedIPv4Networks)
             let live = try SingBoxConfigurationGenerator.liveConfiguration(for: configuration,
@@ -945,10 +1209,12 @@ final class RoutingStore: ObservableObject {
             validationMessage = singBoxBinaryPath() == nil
                 ? "Конфигурация создана · установите sing-box для проверки"
                 : "Конфигурация готова · \(configuration.applications.filter(\.enabled).count) программ"
+            return true
         } catch {
             // Keep the last known-good sing-box.json in place. The privileged
             // supervisor therefore never observes a partially edited config.
             validationMessage = "Не применено: \(error.localizedDescription)"
+            return false
         }
     }
 

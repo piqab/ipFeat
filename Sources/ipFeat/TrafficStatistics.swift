@@ -1,6 +1,6 @@
 import Foundation
 
-struct TrafficBytes: Codable, Equatable {
+struct TrafficBytes: Codable, Equatable, Sendable {
     var upload: Int64 = 0
     var download: Int64 = 0
 
@@ -13,7 +13,7 @@ struct TrafficBytes: Codable, Equatable {
     }
 }
 
-struct TrafficEntry: Codable, Equatable {
+struct TrafficEntry: Codable, Equatable, Sendable {
     var day: String
     var route: String
     var paths: [String]
@@ -41,14 +41,14 @@ struct TrafficEntry: Codable, Equatable {
     }
 }
 
-struct TrafficDocument: Codable, Equatable {
+struct TrafficDocument: Codable, Equatable, Sendable {
     var version: Int
     var id: String
     var updatedAt: String
     var entries: [TrafficEntry]
 }
 
-struct TrafficSnapshot: Codable, Equatable {
+struct TrafficSnapshot: Codable, Equatable, Sendable {
     var sources: [TrafficDocument] = []
     var routeResets: [String: [String: TrafficBytes]] = [:]
     var applicationResets: [String: [String: TrafficBytes]] = [:]
@@ -95,6 +95,13 @@ enum TrafficStatisticsError: LocalizedError {
     }
 }
 
+private enum TrafficRefreshOutcome: Sendable {
+    case missing
+    case unchanged
+    case updated(TrafficDocument, [String: TrafficBytes], [UUID: TrafficBytes], Date)
+    case failed(String)
+}
+
 @MainActor
 final class TrafficStatistics: ObservableObject {
     static let shared = TrafficStatistics()
@@ -111,6 +118,8 @@ final class TrafficStatistics: ObservableObject {
     private var lastRefresh = Date()
     private var lastLive: TrafficDocument?
     private var stateIsValid = true
+    private var refreshInProgress = false
+    private var refreshGeneration = 0
 
     private init() {
         if FileManager.default.fileExists(atPath: Self.stateURL.path) {
@@ -123,10 +132,11 @@ final class TrafficStatistics: ObservableObject {
                 self.error = error.localizedDescription
             }
         }
-        refresh(applications: [])
+        refreshInBackground(applications: [])
     }
 
     func refresh(applications: [RoutedApplication]) {
+        refreshGeneration += 1
         do {
             guard FileManager.default.fileExists(atPath: Self.liveURL.path) else {
                 live = nil
@@ -165,7 +175,76 @@ final class TrafficStatistics: ObservableObject {
         } catch { self.error = error.localizedDescription }
     }
 
-    private static func rate(current: [String: TrafficBytes], previous: [String: TrafficBytes],
+    func refreshInBackground(applications: [RoutedApplication]) {
+        guard !refreshInProgress else { return }
+        refreshInProgress = true
+        refreshGeneration += 1
+        let generation = refreshGeneration
+        let url = Self.liveURL
+        let previous = lastLive
+        let previousRefresh = lastRefresh
+        let aliases = state.applicationPaths
+        Task { [weak self] in
+            let outcome = await Task.detached(priority: .utility) {
+                Self.loadRefresh(url: url, previous: previous, previousRefresh: previousRefresh,
+                                 applications: applications, aliases: aliases)
+            }.value
+            guard let self else { return }
+            self.refreshInProgress = false
+            guard self.refreshGeneration == generation else { return }
+            switch outcome {
+            case .missing:
+                self.live = nil
+                self.lastLive = nil
+                self.routeRates = [:]
+                self.applicationRates = [:]
+            case .unchanged:
+                break
+            case .updated(let current, let routes, let apps, let now):
+                self.routeRates = routes
+                self.applicationRates = apps
+                self.live = current
+                self.lastLive = current
+                self.lastRefresh = now
+                if self.stateIsValid { self.error = nil }
+            case .failed(let message):
+                self.error = message
+            }
+        }
+    }
+
+    nonisolated private static func loadRefresh(url: URL, previous: TrafficDocument?,
+                                                previousRefresh: Date, applications: [RoutedApplication],
+                                                aliases: [String: [String]]) -> TrafficRefreshOutcome {
+        do {
+            guard FileManager.default.fileExists(atPath: url.path) else { return .missing }
+            let current = try JSONDecoder().decode(TrafficDocument.self, from: Data(contentsOf: url))
+            guard TrafficSnapshot(sources: [current]).valid() else { throw TrafficStatisticsError.invalidData }
+            if let previous, previous.id == current.id, previous.updatedAt == current.updatedAt {
+                return .unchanged
+            }
+            let now = Date()
+            let seconds = now.timeIntervalSince(previousRefresh)
+            guard let previous, previous.id == current.id, seconds > 0 else {
+                return .updated(current, [:], [:], now)
+            }
+            let old = aggregate(previous.entries, applications: applications, aliases: aliases)
+            let latest = aggregate(current.entries, applications: applications, aliases: aliases)
+            var routes: [String: TrafficBytes] = [:]
+            for (route, days) in latest.routes {
+                routes[route] = rate(current: days, previous: old.routes[route] ?? [:], seconds: seconds)
+            }
+            var apps: [UUID: TrafficBytes] = [:]
+            for (id, days) in latest.applications {
+                apps[id] = rate(current: days, previous: old.applications[id] ?? [:], seconds: seconds)
+            }
+            return .updated(current, routes, apps, now)
+        } catch {
+            return .failed(error.localizedDescription)
+        }
+    }
+
+    nonisolated private static func rate(current: [String: TrafficBytes], previous: [String: TrafficBytes],
                              seconds: TimeInterval) -> TrafficBytes {
         let currentTotal = current.values.reduce(TrafficBytes(), +)
         let previousTotal = previous.values.reduce(TrafficBytes(), +)
@@ -241,7 +320,7 @@ final class TrafficStatistics: ObservableObject {
         Self.totals(snapshot: state, live: live, applications: applications, period: period, today: today)
     }
 
-    static func totals(snapshot: TrafficSnapshot, live: TrafficDocument?, applications: [RoutedApplication],
+    nonisolated static func totals(snapshot: TrafficSnapshot, live: TrafficDocument?, applications: [RoutedApplication],
                        period: TrafficPeriod, today: String) ->
         (routes: [String: TrafficBytes], applications: [UUID: TrafficBytes]) {
         let entries = snapshot.sources.filter { $0.id != live?.id }.flatMap(\.entries) + (live?.entries ?? [])
@@ -274,7 +353,7 @@ final class TrafficStatistics: ObservableObject {
         owner(of: entry, matchers: ownerMatchers(applications: applications, aliases: aliases))
     }
 
-    private static func ownerMatchers(applications: [RoutedApplication],
+    nonisolated private static func ownerMatchers(applications: [RoutedApplication],
                                       aliases: [String: [String]]) -> [(id: UUID, paths: [String])] {
         applications.map { app in
             let bundle = URL(fileURLWithPath: app.bundlePath).standardizedFileURL
@@ -285,7 +364,7 @@ final class TrafficStatistics: ObservableObject {
         }
     }
 
-    private static func owner(of entry: TrafficEntry, matchers: [(id: UUID, paths: [String])],
+    nonisolated private static func owner(of entry: TrafficEntry, matchers: [(id: UUID, paths: [String])],
                               matched: inout [String: UUID], unmatched: inout Set<String>) -> UUID? {
         for path in entry.paths {
             if let cached = matched[path] { return cached }
@@ -301,13 +380,13 @@ final class TrafficStatistics: ObservableObject {
         return nil
     }
 
-    private static func owner(of entry: TrafficEntry, matchers: [(id: UUID, paths: [String])]) -> UUID? {
+    nonisolated private static func owner(of entry: TrafficEntry, matchers: [(id: UUID, paths: [String])]) -> UUID? {
         var matched: [String: UUID] = [:]
         var unmatched: Set<String> = []
         return owner(of: entry, matchers: matchers, matched: &matched, unmatched: &unmatched)
     }
 
-    private static func aggregate(_ entries: [TrafficEntry], applications: [RoutedApplication],
+    nonisolated private static func aggregate(_ entries: [TrafficEntry], applications: [RoutedApplication],
                                   aliases: [String: [String]]) ->
         (routes: [String: [String: TrafficBytes]], applications: [UUID: [String: TrafficBytes]]) {
         var routes: [String: [String: TrafficBytes]] = [:]

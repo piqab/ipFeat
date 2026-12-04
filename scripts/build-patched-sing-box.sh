@@ -1,13 +1,14 @@
 #!/bin/zsh
 set -euo pipefail
 
-if [[ $# -ne 1 ]]; then
-    echo "Usage: $0 OUTPUT_BINARY"
+if [[ $# -lt 1 || $# -gt 2 || ! "${2:-25}" =~ '^(7|8|9|1[0-9]|2[0-5])$' ]]; then
+    echo "Usage: $0 OUTPUT_BINARY [PATCH_REVISION]"
     exit 1
 fi
 
 ROOT_DIR="${0:A:h:h}"
 OUTPUT="$1"
+PATCH_REVISION="${2:-25}"
 WORK=$(/usr/bin/mktemp -d -t ipfeat-sing-box)
 trap '/bin/rm -rf "$WORK"' EXIT
 
@@ -26,12 +27,12 @@ else
     /usr/bin/tar -xzf "$WORK/source.tar.gz" -C "$WORK"
     /bin/mv "$WORK/sing-box-$REVISION" "$WORK/source"
 fi
-/usr/bin/git -C "$WORK/source" apply --check "$ROOT_DIR/patches/sing-box-1.14.4-ipfeat-8.patch"
-/usr/bin/git -C "$WORK/source" apply "$ROOT_DIR/patches/sing-box-1.14.4-ipfeat-8.patch"
+/usr/bin/git -C "$WORK/source" apply --check "$ROOT_DIR/patches/sing-box-1.14.4-ipfeat-$PATCH_REVISION.patch"
+/usr/bin/git -C "$WORK/source" apply "$ROOT_DIR/patches/sing-box-1.14.4-ipfeat-$PATCH_REVISION.patch"
 
 TAGS='with_gvisor,with_quic,with_dhcp,with_wireguard,with_utls,with_acme,with_clash_api,with_tailscale,with_ccm,with_ocm,with_cloudflared,with_naive_outbound,with_usbip,with_openvpn,with_openconnect'
 cd "$WORK/source"
 GOTOOLCHAIN=auto go build -trimpath -tags "$TAGS" \
     -ldflags '-X github.com/sagernet/sing-box/constant.Version=1.14.4 -s -w' \
     -o "$OUTPUT" ./cmd/sing-box
-"$OUTPUT" version | /usr/bin/grep -F 'ipFeat patch: 1.14.4-8'
+"$OUTPUT" version | /usr/bin/grep -Fx "ipFeat patch: 1.14.4-$PATCH_REVISION"

@@ -1,0 +1,2 @@
+# Before the managed TUN is ready, PF leaves system routing in effect.
+pass quick on lo0 all

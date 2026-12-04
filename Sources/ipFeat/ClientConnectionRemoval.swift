@@ -21,6 +21,9 @@ enum ClientConnectionRemoval {
         for index in candidate.applications.indices where candidate.applications[index].profileID.map(removedProfileIDs.contains) == true {
             candidate.applications[index].profileID = replacementProfileID
         }
+        for index in candidate.savedIPRoutes.indices where candidate.savedIPRoutes[index].profileID.map(removedProfileIDs.contains) == true {
+            candidate.savedIPRoutes[index].profileID = replacementProfileID
+        }
         for index in candidate.commands.indices where candidate.commands[index].profileID.map(removedProfileIDs.contains) == true {
             candidate.commands[index].profileID = replacementProfileID
         }
