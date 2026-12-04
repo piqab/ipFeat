@@ -30,26 +30,20 @@ cp -R "$ROOT_DIR/scripts/service/." "$CONTENTS_DIR/Resources/scripts/service/"
 chmod +x "$CONTENTS_DIR/Resources/scripts/install-patched-engine.sh"
 chmod +x "$CONTENTS_DIR/Resources/scripts/install-network-service.sh" "$CONTENTS_DIR/Resources/scripts/uninstall-network-service.sh"
 mkdir -p "$CONTENTS_DIR/Resources/engines"
-/bin/rm -f "$CONTENTS_DIR/Resources/engines/sing-box-1.14.4-ipfeat-1" \
-    "$CONTENTS_DIR/Resources/engines/sing-box-1.14.4-ipfeat-1.sha256" \
-    "$CONTENTS_DIR/Resources/engines/sing-box-1.14.4-ipfeat-2" \
-    "$CONTENTS_DIR/Resources/engines/sing-box-1.14.4-ipfeat-2.sha256"
-/bin/rm -f "$CONTENTS_DIR/Resources/engines/sing-box-1.14.4-ipfeat-3" \
-    "$CONTENTS_DIR/Resources/engines/sing-box-1.14.4-ipfeat-3.sha256" \
-    "$CONTENTS_DIR/Resources/engines/sing-box-1.14.4-ipfeat-4" \
-    "$CONTENTS_DIR/Resources/engines/sing-box-1.14.4-ipfeat-4.sha256" \
-    "$CONTENTS_DIR/Resources/engines/sing-box-1.14.4-ipfeat-5" \
-    "$CONTENTS_DIR/Resources/engines/sing-box-1.14.4-ipfeat-5.sha256" \
-    "$CONTENTS_DIR/Resources/engines/sing-box-1.14.4-ipfeat-6" \
-    "$CONTENTS_DIR/Resources/engines/sing-box-1.14.4-ipfeat-6.sha256"
-PATCH_BINARY="$CONTENTS_DIR/Resources/engines/sing-box-1.14.4-ipfeat-10"
-if [[ -n "${IPFEAT_PATCHED_BINARY:-}" ]]; then
-    cp "$IPFEAT_PATCHED_BINARY" "$PATCH_BINARY"
-else
-    "$ROOT_DIR/scripts/build-patched-sing-box.sh" "$PATCH_BINARY"
-fi
-chmod +x "$PATCH_BINARY"
-/usr/bin/shasum -a 256 "$PATCH_BINARY" | /usr/bin/awk '{print $1}' > "$PATCH_BINARY.sha256"
+for revision in {7..25}; do
+    name="sing-box-1.14.4-ipfeat-$revision"
+    patch_binary="$CONTENTS_DIR/Resources/engines/$name"
+    if [[ -n "${IPFEAT_PATCHED_BINARIES:-}" ]]; then
+        cp "$IPFEAT_PATCHED_BINARIES/$name" "$patch_binary"
+    elif [[ "$revision" == 20 && -n "${IPFEAT_PATCHED_BINARY:-}" ]]; then
+        cp "$IPFEAT_PATCHED_BINARY" "$patch_binary"
+    else
+        "$ROOT_DIR/scripts/build-patched-sing-box.sh" "$patch_binary" "$revision"
+    fi
+    chmod +x "$patch_binary"
+    "$patch_binary" version | /usr/bin/grep -Fx "ipFeat patch: 1.14.4-$revision"
+    /usr/bin/shasum -a 256 "$patch_binary" | /usr/bin/awk '{print $1}' > "$patch_binary.sha256"
+done
 chmod +x "$CONTENTS_DIR/MacOS/ipFeat"
 chmod +x "$CONTENTS_DIR/MacOS/ipFeatUpdater"
 

@@ -1,6 +1,6 @@
 # sing-box patch status and manual checks
 
-The contract and porting requirements are in [SING_BOX_PATCH.md](SING_BOX_PATCH.md). The current implementation is [patch revision 6](patches/sing-box-1.14.4-ipfeat-6.patch), pinned to sing-box `v1.14.4` at `c005f35300ce76427dc285481ec5695f5b179cd2`. Build it with [build-patched-sing-box.sh](scripts/build-patched-sing-box.sh). This patch affects only the local macOS engine; the VPS uses official sing-box.
+The contract and porting requirements are in [SING_BOX_PATCH.md](SING_BOX_PATCH.md). The current implementation is [patch revision 13](patches/sing-box-1.14.4-ipfeat-13.patch), pinned to sing-box `v1.14.4` at `c005f35300ce76427dc285481ec5695f5b179cd2`. Build it with [build-patched-sing-box.sh](scripts/build-patched-sing-box.sh). This patch affects only the local macOS engine; the VPS uses official sing-box.
 
 Implemented:
 

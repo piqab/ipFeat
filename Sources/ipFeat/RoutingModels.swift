@@ -120,11 +120,12 @@ struct RoutedApplication: Identifiable, Codable, Equatable, Sendable {
     var enabled: Bool
     var launchAfterEngineReady: Bool
     var allowLocalNetwork = false
+    var routeSavedFromPrompt = false
     var askChildCommands = false
 
     private enum CodingKeys: String, CodingKey {
         case id, name, bundlePath, executablePath, bundleIdentifier, groupID, profileID
-        case enabled, launchAfterEngineReady, allowLocalNetwork, askChildCommands
+        case enabled, launchAfterEngineReady, allowLocalNetwork, askChildCommands, routeSavedFromPrompt
     }
 
     init(id: UUID, name: String, bundlePath: String, executablePath: String,
@@ -154,6 +155,7 @@ struct RoutedApplication: Identifiable, Codable, Equatable, Sendable {
         profileID = try values.decodeIfPresent(UUID.self, forKey: .profileID)
         enabled = try values.decode(Bool.self, forKey: .enabled)
         launchAfterEngineReady = try values.decodeIfPresent(Bool.self, forKey: .launchAfterEngineReady) ?? false
+        routeSavedFromPrompt = try values.decodeIfPresent(Bool.self, forKey: .routeSavedFromPrompt) ?? false
         allowLocalNetwork = try values.decodeIfPresent(Bool.self, forKey: .allowLocalNetwork) ?? false
         askChildCommands = try values.decodeIfPresent(Bool.self, forKey: .askChildCommands) ?? false
     }
@@ -257,6 +259,22 @@ struct DomainRouteRule: Identifiable, Codable, Equatable, Sendable {
     }
 }
 
+struct SavedIPRoute: Codable, Equatable, Identifiable, Sendable {
+    var id = UUID()
+    var address: String
+    var groupID = RoutingConfiguration.savedProcessGroupID
+    var profileID: UUID?
+    var enabled = true
+
+    static func isIPv4(_ address: String) -> Bool {
+        let parts = address.split(separator: ".", omittingEmptySubsequences: false)
+        return parts.count == 4 && parts.allSatisfy { part in
+            guard let number = UInt8(part) else { return false }
+            return String(number) == part
+        }
+    }
+}
+
 struct RoutingConfiguration: Codable, Equatable, Sendable {
     static let savedProcessGroupID = UUID(uuidString: "8BB858BB-93AB-4D83-B325-26D45EF0B004")!
 
@@ -266,10 +284,18 @@ struct RoutingConfiguration: Codable, Equatable, Sendable {
     var commands: [RoutedCommand] = []
     var childCommandChoices: [ChildCommandChoice] = []
     var savedProcessRoutes: [SavedProcessRoute] = []
+    var savedIPRoutes: [SavedIPRoute] = []
     var savedProcessChildPromptsMigrated = false
     var singBoxAlwaysOn = true
     var serviceStartsAtBoot = true
     var globalStartupKillSwitch = true
+    var askUnknownProcesses = false
+    var promptLocalIPv4Connections = false
+    var controlUnattributedConnections = false
+    var promptEveryConnection = false
+    var interceptionPromptConfigured = false
+    var dynamicLocalRouting = true
+    var detailedNetworkLog = false
     var mainConfigurationJSON = Self.defaultMainConfigurationJSON
     var defaultRoute: DefaultRoute?
     var webKitProfileID: UUID?
@@ -301,6 +327,25 @@ struct RoutingConfiguration: Codable, Equatable, Sendable {
             if let groupID = savedProcessRoutes[index].groupID, knownGroupIDs.contains(groupID) { continue }
             savedProcessRoutes[index].groupID = Self.savedProcessGroupID
         }
+        for index in savedIPRoutes.indices where !knownGroupIDs.contains(savedIPRoutes[index].groupID) {
+            savedIPRoutes[index].groupID = Self.savedProcessGroupID
+        }
+    }
+
+    func effectiveProfileID(groupID: UUID?, profileID: UUID?) -> UUID? {
+        profileID ?? groups.first(where: { $0.id == groupID && !$0.usesIndividualRoutes })?.profileID
+    }
+
+    func effectiveRoute(for entry: SavedIPRoute) -> DefaultRoute {
+        let id = effectiveProfileID(groupID: entry.groupID, profileID: entry.profileID)
+        guard let profile = profiles.first(where: { $0.id == id }) else {
+            return SingBoxConfigurationGenerator.defaultRoute(for: self)
+        }
+        switch profile.kind {
+        case .outbound: return .outbound(profile.outboundTag)
+        case .block: return .block
+        case .localOnly, .localNetwork: return .localOnly
+        }
     }
 
     func outboundDisplayName(for tag: String) -> String {
@@ -311,8 +356,10 @@ struct RoutingConfiguration: Codable, Equatable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case profiles, groups, applications, commands, childCommandChoices, savedProcessRoutes, savedProcessChildPromptsMigrated
+        case profiles, groups, applications, commands, childCommandChoices, savedProcessRoutes, savedIPRoutes, savedProcessChildPromptsMigrated
         case singBoxAlwaysOn, serviceStartsAtBoot
+        case askUnknownProcesses, promptLocalIPv4Connections, controlUnattributedConnections
+        case promptEveryConnection, interceptionPromptConfigured, dynamicLocalRouting, detailedNetworkLog
         case globalStartupKillSwitch, mainConfigurationJSON, defaultRoute, webKitProfileID, webKitProxyEnabled
         case selfProxySeeded, redirects, domainRules, clientConnections, usesManagedServerConfiguration
     }
@@ -325,6 +372,12 @@ struct RoutingConfiguration: Codable, Equatable, Sendable {
         singBoxAlwaysOn: Bool = true,
         serviceStartsAtBoot: Bool = true,
         globalStartupKillSwitch: Bool = true,
+        askUnknownProcesses: Bool = false,
+        promptLocalIPv4Connections: Bool = false,
+        controlUnattributedConnections: Bool = false,
+        promptEveryConnection: Bool = false,
+        interceptionPromptConfigured: Bool = false,
+        dynamicLocalRouting: Bool = true,
         mainConfigurationJSON: String = Self.defaultMainConfigurationJSON,
         redirects: [ApplicationRedirect] = [],
         defaultRoute: DefaultRoute? = nil,
@@ -338,6 +391,12 @@ struct RoutingConfiguration: Codable, Equatable, Sendable {
         self.singBoxAlwaysOn = singBoxAlwaysOn
         self.serviceStartsAtBoot = serviceStartsAtBoot
         self.globalStartupKillSwitch = globalStartupKillSwitch
+        self.askUnknownProcesses = askUnknownProcesses
+        self.promptLocalIPv4Connections = promptLocalIPv4Connections
+        self.controlUnattributedConnections = controlUnattributedConnections
+        self.promptEveryConnection = promptEveryConnection
+        self.interceptionPromptConfigured = interceptionPromptConfigured
+        self.dynamicLocalRouting = dynamicLocalRouting
         self.mainConfigurationJSON = mainConfigurationJSON
         self.usesManagedServerConfiguration = mainConfigurationJSON == Self.defaultMainConfigurationJSON
         self.defaultRoute = defaultRoute
@@ -354,10 +413,18 @@ struct RoutingConfiguration: Codable, Equatable, Sendable {
         commands = try values.decodeIfPresent([RoutedCommand].self, forKey: .commands) ?? []
         childCommandChoices = try values.decodeIfPresent([ChildCommandChoice].self, forKey: .childCommandChoices) ?? []
         savedProcessRoutes = try values.decodeIfPresent([SavedProcessRoute].self, forKey: .savedProcessRoutes) ?? []
+        savedIPRoutes = try values.decodeIfPresent([SavedIPRoute].self, forKey: .savedIPRoutes) ?? []
         savedProcessChildPromptsMigrated = try values.decodeIfPresent(Bool.self, forKey: .savedProcessChildPromptsMigrated) ?? false
         singBoxAlwaysOn = try values.decodeIfPresent(Bool.self, forKey: .singBoxAlwaysOn) ?? true
         serviceStartsAtBoot = try values.decodeIfPresent(Bool.self, forKey: .serviceStartsAtBoot) ?? true
         globalStartupKillSwitch = try values.decodeIfPresent(Bool.self, forKey: .globalStartupKillSwitch) ?? true
+        askUnknownProcesses = try values.decodeIfPresent(Bool.self, forKey: .askUnknownProcesses) ?? false
+        promptLocalIPv4Connections = try values.decodeIfPresent(Bool.self, forKey: .promptLocalIPv4Connections) ?? false
+        controlUnattributedConnections = try values.decodeIfPresent(Bool.self, forKey: .controlUnattributedConnections) ?? false
+        promptEveryConnection = try values.decodeIfPresent(Bool.self, forKey: .promptEveryConnection) ?? false
+        interceptionPromptConfigured = try values.decodeIfPresent(Bool.self, forKey: .interceptionPromptConfigured) ?? false
+        dynamicLocalRouting = try values.decodeIfPresent(Bool.self, forKey: .dynamicLocalRouting) ?? true
+        detailedNetworkLog = try values.decodeIfPresent(Bool.self, forKey: .detailedNetworkLog) ?? false
         mainConfigurationJSON = try values.decodeIfPresent(String.self, forKey: .mainConfigurationJSON)
             ?? Self.defaultMainConfigurationJSON
         defaultRoute = try values.decodeIfPresent(DefaultRoute.self, forKey: .defaultRoute)

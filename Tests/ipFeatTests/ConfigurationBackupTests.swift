@@ -103,6 +103,7 @@ final class ConfigurationBackupTests: XCTestCase {
         var routing = RoutingConfiguration(defaultRoute: .outbound("proxy"))
         routing.commands = [RoutedCommand(name: "ssh", executablePath: "/usr/bin/ssh")]
         routing.savedProcessRoutes = [SavedProcessRoute(executablePath: "/usr/bin/curl", route: .outbound("proxy"))]
+        routing.savedIPRoutes = [SavedIPRoute(address: "192.0.2.25", profileID: RoutingProfile.block.id, enabled: false)]
         var connection = ClientConnection(name: "VPS", outboundTag: "server-test",
                                           serverIPv4: "203.0.113.10", protocolName: "vless",
                                           singBoxVersion: "1.12.0")
@@ -151,6 +152,7 @@ final class ConfigurationBackupTests: XCTestCase {
         XCTAssertEqual(decoded.routing.clientConnections, [connection])
         XCTAssertEqual(decoded.routing.commands, routing.commands)
         XCTAssertEqual(decoded.routing.savedProcessRoutes, routing.savedProcessRoutes)
+        XCTAssertEqual(decoded.routing.savedIPRoutes, routing.savedIPRoutes)
         XCTAssertEqual(decoded.routing.clientConnections[0].outboundJSON, connection.outboundJSON)
         XCTAssertEqual(decoded.serverConfigurations, backup.serverConfigurations)
         XCTAssertEqual(decoded.processAISettings?.profiles, [aiProfile])
@@ -173,6 +175,13 @@ final class ConfigurationBackupTests: XCTestCase {
             serverIPv4: "203.0.113.10", protocolName: "vless", singBoxVersion: "1.12.0")]
         let backup = ConfigurationBackup(routing: routing, launchAtLogin: false, configurationHistory: [])
         XCTAssertThrowsError(try ConfigurationArchive.encrypt(backup, password: "strong-password"))
+    }
+
+    func testArchiveRejectsDuplicateSavedIPs() {
+        var routing = RoutingConfiguration()
+        routing.savedIPRoutes = [SavedIPRoute(address: "192.0.2.25"), SavedIPRoute(address: "192.0.2.25")]
+        let backup = ConfigurationBackup(routing: routing, launchAtLogin: false, configurationHistory: [])
+        XCTAssertThrowsError(try ConfigurationArchive.validateContents(backup))
     }
 
     func testVersionOneArchiveRemainsReadable() throws {
@@ -301,6 +310,34 @@ final class ConfigurationBackupTests: XCTestCase {
         XCTAssertTrue(planned.applications.allSatisfy { $0.groupID == newGroup })
         XCTAssertTrue(planned.applications.allSatisfy(\.askChildCommands))
         XCTAssertFalse(planned.applications.contains { $0.bundlePath == existingURL.path })
+        XCTAssertTrue(planned.replacementIDs.isEmpty)
+    }
+
+    @MainActor func testBatchImportReplacesDisabledApplicationInsteadOfSilentlySkippingIt() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ipfeat-disabled-import-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let applicationURL = try makeApplication(named: "Windows App", in: directory)
+        let oldID = UUID()
+        let existing = RoutedApplication(
+            id: oldID, name: "Windows App", bundlePath: applicationURL.path,
+            executablePath: applicationURL.appendingPathComponent("Contents/MacOS/Windows App").path,
+            bundleIdentifier: "test.ipfeat.Windows-App", groupID: UUID(), profileID: UUID(),
+            enabled: false, launchAfterEngineReady: true
+        )
+
+        let planned = RoutingStore.planApplicationImports(
+            [applicationURL], existing: [existing], groupID: nil
+        )
+
+        XCTAssertTrue(planned.errors.isEmpty)
+        XCTAssertEqual(planned.replacementIDs, Set([oldID]))
+        XCTAssertEqual(planned.applications.count, 1)
+        XCTAssertNotEqual(planned.applications[0].id, oldID)
+        XCTAssertTrue(planned.applications[0].enabled)
+        XCTAssertNil(planned.applications[0].groupID)
+        XCTAssertNil(planned.applications[0].profileID)
+        XCTAssertFalse(planned.applications[0].launchAfterEngineReady)
     }
 
     @MainActor func testSelfApplicationStartsOnProxyAndFollowsBundleMove() {

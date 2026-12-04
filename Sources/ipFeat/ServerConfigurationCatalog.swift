@@ -22,6 +22,36 @@ enum ServerConfigurationCatalog {
         return result
     }
 
+    static func removeTCPOnlyOutbounds(from configuration: RoutingConfiguration) -> RoutingConfiguration {
+        var result = configuration
+        result.mainConfigurationJSON = configurationAllowingUDP(configuration.mainConfigurationJSON)
+        for index in result.clientConnections.indices {
+            result.clientConnections[index].outboundJSON =
+                result.clientConnections[index].outboundJSON.map(outboundAllowingUDP)
+        }
+        return result
+    }
+
+    static func configurationAllowingUDP(_ json: String) -> String {
+        guard var root = try? rootObject(json),
+              var outbounds = root["outbounds"] as? [[String: Any]] else { return json }
+        var changed = false
+        for index in outbounds.indices where outbounds[index]["network"] as? String == "tcp" {
+            outbounds[index].removeValue(forKey: "network")
+            changed = true
+        }
+        guard changed else { return json }
+        root["outbounds"] = outbounds
+        return (try? encode(root)) ?? json
+    }
+
+    static func outboundAllowingUDP(_ json: String) -> String {
+        guard var outbound = try? rootObject(json),
+              outbound["network"] as? String == "tcp" else { return json }
+        outbound.removeValue(forKey: "network")
+        return (try? encode(outbound)) ?? json
+    }
+
     static func report(_ configuration: RoutingConfiguration) -> MigrationReport {
         let root = try? rootObject(configuration.mainConfigurationJSON)
         let outbounds = root?["outbounds"] as? [[String: Any]] ?? []
@@ -34,6 +64,7 @@ enum ServerConfigurationCatalog {
         var references: [String] = []
         let assignedProfiles = Set(configuration.groups.compactMap(\.profileID)
             + configuration.applications.compactMap(\.profileID)
+            + configuration.savedIPRoutes.compactMap(\.profileID)
             + configuration.commands.compactMap(\.profileID)
             + [configuration.webKitProfileID].compactMap { $0 })
         for profile in configuration.profiles where profile.kind == .outbound &&
@@ -128,6 +159,11 @@ enum ServerConfigurationCatalog {
             throw failure("Invalid sing-box JSON")
         }
         return object
+    }
+
+    private static func encode(_ object: [String: Any]) throws -> String {
+        let data = try JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+        return String(decoding: data, as: UTF8.self)
     }
 
     private static func failure(_ message: String) -> NSError {

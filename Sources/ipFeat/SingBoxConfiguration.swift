@@ -2,10 +2,8 @@ import Foundation
 
 enum SingBoxConfigurationGenerator {
     static let managedInboundTag = "ipfeat-tun"
-    // Darwin's utun driver only accepts names matching utunN. A high fixed
-    // index keeps the PF kill switch deterministic and avoids ordinary VPNs.
-    static let managedInterfaceName = "utun100"
     static let localDirectTag = "ipfeat-local-direct"
+    private static let formerLocalStaticTag = "ipfeat-local-static"
     static let updaterInboundTag = "ipfeat-updater"
     static let updaterPort = 38_999
 
@@ -25,35 +23,41 @@ enum SingBoxConfigurationGenerator {
         baseConfiguration.applications = []
         baseConfiguration.commands = []
         baseConfiguration.savedProcessRoutes = []
+        baseConfiguration.savedIPRoutes = []
         baseConfiguration.redirects = []
         baseConfiguration.domainRules = []
         baseConfiguration.webKitProfileID = nil
         baseConfiguration.webKitProxyEnabled = false
         let base = try build(for: baseConfiguration, localNetworks: localNetworks, ancestorMatching: false).data
-        var prompts: [[String: Any]] = configuration.applications.filter { $0.enabled && $0.askChildCommands }.map { app in
-            let savedPaths = configuration.childCommandChoices
-                .filter { $0.applicationID == app.id }.map(\.executablePath)
-            let globalPaths = configuration.commands.filter { $0.enabled && $0.profileID != nil }
-                .flatMap { command -> [String] in
-                    let url = URL(fileURLWithPath: command.executablePath).standardizedFileURL
-                    return [url.path, url.resolvingSymlinksInPath().path]
-                }
-            return ["application_id": app.id.uuidString,
-             "application_name": app.name,
-             "process_path_regex": processPathPatterns(for: app),
-             "exclude_process_paths": Array(Set(savedPaths + globalPaths + configuration.savedProcessRoutes.filter(\.enabled).map(\.executablePath))).sorted()]
+        let enabledProcesses = configuration.savedProcessRoutes.filter(\.enabled)
+        let sharedPaths = enabledProcesses.flatMap { executablePathAliases($0.executablePath) }
+        let legacyCommandPaths = configuration.commands.filter { $0.enabled && $0.profileID != nil }
+            .flatMap { executablePathAliases($0.executablePath) }
+        let savedChildren = Dictionary(grouping: configuration.childCommandChoices, by: \.applicationID)
+        func parent(_ id: UUID, name: String, patterns: [String], asks: Bool) -> [String: Any] {
+            let paths = savedChildren[id, default: []].flatMap { executablePathAliases($0.executablePath) }
+            return ["application_id": id.uuidString, "application_name": name, "process_path_regex": patterns,
+                    "use_shared_routes": !asks, "saved_child_paths": Array(Set(paths)).sorted()]
         }
-        for route in configuration.savedProcessRoutes where route.enabled && route.askChildCommands {
-            let savedPaths = configuration.childCommandChoices
-                .filter { $0.applicationID == route.id }.map(\.executablePath)
-            prompts.append(["application_id": route.id.uuidString,
-                            "application_name": URL(fileURLWithPath: route.executablePath).lastPathComponent,
-                            "process_path_regex": processPathPatterns(for: route),
-                            "exclude_process_paths": Array(Set(savedPaths + configuration.savedProcessRoutes.filter(\.enabled).map(\.executablePath))).sorted()])
+        let parents = configuration.applications.filter(\.enabled).map {
+            parent($0.id, name: $0.name, patterns: exactExecutablePathPatterns($0.executablePath),
+                   asks: $0.askChildCommands)
+        } + enabledProcesses.map {
+            parent($0.id, name: savedProcessDisplayName($0.executablePath),
+                   patterns: processPathPatterns(for: $0), asks: $0.askChildCommands)
+        }
+        let savedProcessIDs = Set(enabledProcesses.map { $0.id.uuidString })
+        let prompts = parents.filter { $0["use_shared_routes"] as? Bool == false }.map { parent -> [String: Any] in
+            var legacy = parent
+            let id = parent["application_id"] as? String ?? ""
+            let savedPaths = parent["saved_child_paths"] as? [String] ?? []
+            let legacyPaths = savedProcessIDs.contains(id) ? sharedPaths : sharedPaths + legacyCommandPaths
+            legacy["exclude_process_paths"] = Array(Set(savedPaths + legacyPaths)).sorted()
+            return legacy
         }
         let socketPath = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/ipFeat/child-route.sock").path
-        let knownAppPatterns = configuration.applications.flatMap(processPathPatterns)
+        let knownAppPatterns = configuration.applications.filter(\.enabled).flatMap(processPathPatterns)
             + ((configuration.webKitProfileID != nil || configuration.webKitProxyEnabled)
                 ? ["com\\.apple\\.WebKit\\.Networking"] : [])
         let knownCommandPaths = configuration.commands.flatMap { command -> [String] in
@@ -63,11 +67,41 @@ enum SingBoxConfigurationGenerator {
             let url = URL(fileURLWithPath: choice.executablePath).standardizedFileURL
             return [url.path, url.resolvingSymlinksInPath().path]
         }
+        let resolvedLocalPaths = configuration.applications.filter { $0.enabled && $0.routeSavedFromPrompt }
+            .map(\.executablePath) + configuration.savedProcessRoutes.filter(\.enabled).map(\.executablePath)
+        let resolvedPathAliases = resolvedLocalPaths.flatMap { path in
+            let url = URL(fileURLWithPath: path).standardizedFileURL
+            return [url.path, url.resolvingSymlinksInPath().path]
+        }
+        let enabledDomains = configuration.domainRules.filter(\.enabled)
+        var ipRoutes: [String: String] = [:]
+        for entry in configuration.savedIPRoutes where entry.enabled
+            && configuration.effectiveProfileID(groupID: entry.groupID, profileID: entry.profileID) != nil {
+            switch configuration.effectiveRoute(for: entry) {
+            case .outbound(let tag): ipRoutes[entry.address] = tag
+            case .localOnly, .block: ipRoutes[entry.address] = "reject"
+            }
+        }
         let policy = try JSONSerialization.data(withJSONObject: ["rules": live.liveRules,
+                                                                 "priority_block_count": live.priorityBlockCount,
                                                                  "prompts": prompts,
+                                                                 "child_scope_parents": parents,
+                                                                 "shared_child_paths": Array(Set(sharedPaths)).sorted(),
+                                                                 "shared_process_rules": live.sharedProcessRules,
+                                                                 "child_rule_parents": live.childRuleParents,
                                                                  "socket_path": socketPath,
-                                                                 "ask_unknown_processes": true,
+                                                                 "ask_unknown_processes": configuration.askUnknownProcesses,
+                                                                 "prompt_local_connections": configuration.promptLocalIPv4Connections,
+                                                                 "prompt_local_children": true,
+                                                                 "control_unattributed_connections": configuration.controlUnattributedConnections,
+                                                                 "prompt_every_connection": configuration.promptEveryConnection,
+                                                                 "initial_prompt_required": !configuration.interceptionPromptConfigured,
+                                                                 "unattributed_ip_routes": ipRoutes,
+                                                                 "local_outbound": localDirectTag,
+                                                                 "prompt_bypass_domains": enabledDomains.filter { !$0.normalizedPattern.hasPrefix("*.") }.map(\.normalizedPattern),
+                                                                 "prompt_bypass_domain_suffixes": enabledDomains.filter { $0.normalizedPattern.hasPrefix("*.") }.map { String($0.normalizedPattern.dropFirst()) },
                                                                  "known_process_paths": Array(Set(knownCommandPaths)).sorted(),
+                                                                 "resolved_local_paths": Array(Set(resolvedPathAliases)).sorted(),
                                                                  "known_process_path_regex": Array(Set(knownAppPatterns)).sorted()],
                                                 options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
         return (base, policy)
@@ -76,43 +110,34 @@ enum SingBoxConfigurationGenerator {
     private static func build(
         for configuration: RoutingConfiguration,
         localNetworks: [LocalIPv4Network], ancestorMatching: Bool
-    ) throws -> (data: Data, liveRules: [[String: Any]]) {
+    ) throws -> (data: Data, liveRules: [[String: Any]], priorityBlockCount: Int,
+                 sharedProcessRules: [Int], childRuleParents: [String: String]) {
         var root = try parseRoot(configuration.mainConfigurationJSON)
+        if configuration.detailedNetworkLog {
+            var logging = root["log"] as? [String: Any] ?? [:]
+            logging["level"] = "debug"
+            logging["timestamp"] = true
+            logging["disabled"] = false
+            logging.removeValue(forKey: "output")
+            root["log"] = logging
+        }
+        let localRouteTag = localDirectTag
         let availableTags = try outboundTags(in: root)
         var dns = root["dns"] as? [String: Any] ?? [:]
         dns["strategy"] = "ipv4_only"
         root["dns"] = dns
         let enabledApps = configuration.applications.filter(\.enabled)
-        let localAccessApps = enabledApps.filter(\.allowLocalNetwork)
-        var appsByOutbound: [String: [RoutedApplication]] = [:]
-        var blockedApps: [RoutedApplication] = []
-        var localOnlyApps: [RoutedApplication] = []
-        var localNetworkApps: [RoutedApplication] = []
-
-        for app in enabledApps {
-            guard !app.executablePath.isEmpty else { throw RoutingConfigurationError.noExecutable(app.name) }
-            guard let profileID = effectiveProfileID(for: app, configuration: configuration) else { continue }
-            guard let profile = configuration.profiles.first(where: { $0.id == profileID }) else {
-                throw RoutingConfigurationError.missingProfile(app.name)
-            }
-            switch profile.kind {
-            case .block:
-                blockedApps.append(app); continue
-            case .localOnly:
-                localOnlyApps.append(app); continue
-            case .localNetwork:
-                localNetworkApps.append(app); continue
-            case .outbound:
-                break
-            }
-            let tag = profile.outboundTag.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !tag.isEmpty else { throw RoutingConfigurationError.missingOutbound(profile.name) }
-            guard availableTags.contains(tag) else { throw RoutingConfigurationError.unknownOutbound(tag) }
-            appsByOutbound[tag, default: []].append(app)
-        }
+        let personalApps = try applicationRules(enabledApps.filter { $0.profileID != nil },
+                                                configuration: configuration, availableTags: availableTags)
+        let groupApps = try applicationRules(enabledApps.filter { $0.profileID == nil },
+                                             configuration: configuration, availableTags: availableTags)
+        let ipRules = try savedIPRules(configuration: configuration, availableTags: availableTags)
 
         var outbounds = root["outbounds"] as? [[String: Any]] ?? []
-        outbounds.removeAll { ($0["tag"] as? String) == localDirectTag }
+        outbounds.removeAll {
+            let tag = ($0["tag"] as? String) ?? ""
+            return tag == localDirectTag || tag == formerLocalStaticTag
+        }
         let connectedNetworks = Array(Set(localNetworks)).sorted {
             if $0.prefixLength != $1.prefixLength { return $0.prefixLength > $1.prefixLength }
             if $0.networkAddress != $1.networkAddress { return $0.networkAddress < $1.networkAddress }
@@ -140,9 +165,9 @@ enum SingBoxConfigurationGenerator {
         inbounds.insert([
             "type": "tun",
             "tag": managedInboundTag,
-            "interface_name": managedInterfaceName,
             "address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
             "auto_route": true,
+            "route_exclude_address": ["255.255.255.255/32"],
             "strict_route": true,
             "dns_mode": "hijack"
         ], at: 0)
@@ -163,88 +188,116 @@ enum SingBoxConfigurationGenerator {
         let selectedDefault = configuration.defaultRoute ?? .outbound(
             (route["final"] as? String) ?? availableTags.sorted().first ?? ""
         )
+        let directLocalByDefault: Bool
         let defaultRules: [[String: Any]]
         switch selectedDefault {
         case .outbound(let selectedTag):
+            directLocalByDefault = true
             let tag = selectedTag.trimmingCharacters(in: .whitespacesAndNewlines)
             guard availableTags.contains(tag) else { throw RoutingConfigurationError.unknownOutbound(tag) }
             defaultRules = [["inbound": [managedInboundTag], "action": "route", "outbound": tag]]
             route["final"] = tag
         case .localOnly:
+            directLocalByDefault = false
+            var dnsRules = dns["rules"] as? [[String: Any]] ?? []
+            dnsRules.insert(["inbound": [managedInboundTag], "action": "reject"], at: 0)
+            dns["rules"] = dnsRules
+            root["dns"] = dns
             defaultRules = [
-                ["inbound": [managedInboundTag], "ip_cidr": ["127.0.0.0/8"], "action": "route", "outbound": localDirectTag],
+                ["inbound": [managedInboundTag], "ip_cidr": ["127.0.0.0/8"], "action": "route", "outbound": localRouteTag],
                 ["inbound": [managedInboundTag], "action": "reject"]
             ]
         case .block:
+            directLocalByDefault = false
+            var dnsRules = dns["rules"] as? [[String: Any]] ?? []
+            dnsRules.insert(["inbound": [managedInboundTag], "action": "reject"], at: 0)
+            dns["rules"] = dnsRules
+            root["dns"] = dns
             defaultRules = [["inbound": [managedInboundTag], "action": "reject"]]
         }
-        let managedRules: [[String: Any]] = appsByOutbound.keys.sorted().map { tag in
-            [
-                "process_path_regex": appsByOutbound[tag, default: []]
-                    .flatMap(processPathPatterns).sorted(),
-                "action": "route",
-                "outbound": tag
-            ]
-        }
         let webKitRules = try webKitRules(configuration: configuration,
-                                         availableTags: availableTags, localNetworks: connectedNetworks)
+                                         availableTags: availableTags, localNetworks: connectedNetworks,
+                                         localRouteTag: localRouteTag)
         let redirects = try redirectRules(
             configuration: configuration, enabledApps: enabledApps,
-            localNetworks: connectedNetworks
+            localNetworks: connectedNetworks, localRouteTag: localRouteTag
         )
         let commandRules = try commandRules(
             configuration: configuration, availableTags: availableTags,
-            localNetworks: connectedNetworks
+            localNetworks: connectedNetworks, localRouteTag: localRouteTag
         )
         let savedProcessRules = try savedProcessRules(
             configuration: configuration, availableTags: availableTags,
-            localNetworks: connectedNetworks
+            localNetworks: connectedNetworks, localRouteTag: localRouteTag
         )
         let childRules = ancestorMatching
             ? try childCommandRules(configuration: configuration, availableTags: availableTags,
-                                    localNetworks: connectedNetworks)
-            : []
-        let localRules = localAccessRules(
-            blockedApps: blockedApps,
-            localOnlyApps: localOnlyApps,
-            localNetworkApps: localNetworkApps,
-            additionalLocalApps: localAccessApps,
-            localNetworks: connectedNetworks
-        )
-        let domainRules = try domainRouteRules(configuration.domainRules, availableTags: availableTags)
+                                    localRouteTag: localRouteTag)
+            : (routes: [], blocks: [])
+        let privateIPv4 = ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12",
+                           "192.168.0.0/16", "169.254.0.0/16", "224.0.0.0/4"]
+        let domainRules = try domainRouteRules(configuration.domainRules, availableTags: availableTags).map { rule -> [String: Any] in
+            var domainMatch = rule
+            domainMatch.removeValue(forKey: "action")
+            domainMatch.removeValue(forKey: "outbound")
+            return ["type": "logical", "mode": "and", "rules": [
+                domainMatch,
+                ["ip_cidr": privateIPv4, "invert": true]
+            ], "action": "route", "outbound": (rule["outbound"] as? String) ?? ""]
+        }
         let updaterOutbound = availableTags.contains("proxy")
             ? "proxy" : ((route["final"] as? String).flatMap { availableTags.contains($0) ? $0 : nil }
                 ?? availableTags.sorted().first ?? "")
         let updaterRule: [[String: Any]] = [[
             "inbound": [updaterInboundTag], "action": "route", "outbound": updaterOutbound
         ]]
-        let ipv6Rules: [[String: Any]] = [
-            ["inbound": [managedInboundTag], "ip_version": 6, "port": [53], "action": "hijack-dns"],
-            ["ip_version": 6, "action": "reject"]
+        let externalDNSRule: [String: Any] = [
+            "type": "logical", "mode": "and",
+            "rules": [["inbound": [managedInboundTag], "port": [53]],
+                      ["ip_cidr": privateIPv4, "invert": true]],
+            "action": "hijack-dns"
         ]
-        var liveRules: [[String: Any]] = ipv6Rules
+        let appBlocks = personalApps.blocks + groupApps.blocks
+        var liveRules = ipRules.blocks + (ancestorMatching ? appBlocks.map(withAncestorMatching) : appBlocks)
+        var sharedProcessIndexes: [Int] = []
+        var childRuleParents: [String: String] = [:]
+        func appendShared(_ rules: [[String: Any]]) {
+            sharedProcessIndexes.append(contentsOf: liveRules.count..<(liveRules.count + rules.count))
+            liveRules.append(contentsOf: rules)
+        }
+        func appendChild(_ rules: [ChildCommandRule]) {
+            for rule in rules {
+                childRuleParents[String(liveRules.count)] = rule.parentID.uuidString
+                liveRules.append(rule.rule)
+            }
+        }
+        appendShared(savedProcessRules.blocks)
+        appendChild(childRules.blocks)
+        let priorityBlockCount = liveRules.count
+        liveRules.append(["ip_version": 6, "action": "reject"])
         liveRules.append(contentsOf: updaterRule)
+        liveRules.append(contentsOf: ipRules.personal)
+        liveRules.append(contentsOf: ancestorMatching ? redirects.map(withAncestorMatching) : redirects)
+        appendChild(childRules.routes)
+        appendShared(savedProcessRules.routes)
+        appendShared(commandRules)
+        liveRules.append(contentsOf: ancestorMatching ? personalApps.routes.map(withAncestorMatching) : personalApps.routes)
+        liveRules.append(contentsOf: ipRules.group)
+        liveRules.append(contentsOf: ancestorMatching ? groupApps.routes.map(withAncestorMatching) : groupApps.routes)
+        liveRules.append(externalDNSRule)
         if !domainRules.isEmpty {
             liveRules.append(contentsOf: [
                 ["action": "sniff"],
-                ["protocol": "dns", "action": "hijack-dns"],
-                ["port": 53, "action": "hijack-dns"]
+                ["type": "logical", "mode": "and",
+                 "rules": [["protocol": "dns"], ["ip_cidr": privateIPv4, "invert": true]],
+                 "action": "hijack-dns"]
             ])
         }
-        liveRules.append(contentsOf: ancestorMatching ? redirects.map(withAncestorMatching) : redirects)
-        liveRules.append(contentsOf: ancestorMatching ? localRules.map(withAncestorMatching) : localRules)
         liveRules.append(contentsOf: domainRules)
-        liveRules.append(contentsOf: childRules)
-        liveRules.append(contentsOf: savedProcessRules)
-        liveRules.append(contentsOf: commandRules)
         liveRules.append(contentsOf: webKitRules)
-        liveRules.append(contentsOf: ancestorMatching ? managedRules.map(withAncestorMatching) : managedRules)
-        if case .outbound = selectedDefault {
-            // Unlisted processes have no app-specific LAN rule. Keep their
-            // private IPv4 traffic on the Mac's network without pinning a
-            // physical interface or current subnet.
-            liveRules.append(["ip_version": 4, "ip_is_private": true, "action": "route",
-                              "outbound": localDirectTag])
+        if directLocalByDefault {
+            liveRules.append(["inbound": [managedInboundTag], "ip_cidr": privateIPv4,
+                              "action": "route", "outbound": localRouteTag])
         }
         var allRules = liveRules
         allRules.append(contentsOf: infrastructureRules)
@@ -258,7 +311,7 @@ enum SingBoxConfigurationGenerator {
             withJSONObject: root,
             options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         )
-        return (data, liveRules)
+        return (data, liveRules, priorityBlockCount, sharedProcessIndexes, childRuleParents)
     }
 
     private static func withAncestorMatching(_ rule: [String: Any]) -> [String: Any] {
@@ -282,7 +335,8 @@ enum SingBoxConfigurationGenerator {
     private static func webKitRules(
         configuration: RoutingConfiguration,
         availableTags: Set<String>,
-        localNetworks: [LocalIPv4Network]
+        localNetworks: [LocalIPv4Network],
+        localRouteTag: String
     ) throws -> [[String: Any]] {
         let profile: RoutingProfile
         if let id = configuration.webKitProfileID {
@@ -307,19 +361,24 @@ enum SingBoxConfigurationGenerator {
         case .outbound:
             let tag = profile.outboundTag.trimmingCharacters(in: .whitespacesAndNewlines)
             guard availableTags.contains(tag) else { throw RoutingConfigurationError.unknownOutbound(tag) }
-            return [route(["action": "route", "outbound": tag])]
+            return [
+                route(["ip_cidr": ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12",
+                                   "192.168.0.0/16", "169.254.0.0/16", "224.0.0.0/4"],
+                       "action": "route", "outbound": localRouteTag]),
+                route(["action": "route", "outbound": tag])
+            ]
         case .block:
             return [route(["action": "reject"])]
         case .localOnly:
             return [
-                route(["ip_cidr": ["127.0.0.0/8"], "action": "route", "outbound": localDirectTag]),
+                route(["ip_cidr": ["127.0.0.0/8"], "action": "route", "outbound": localRouteTag]),
                 route(["action": "reject"])
             ]
         case .localNetwork:
             return [
                 route(["ip_cidr": ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12",
                                    "192.168.0.0/16", "169.254.0.0/16", "224.0.0.251/32"],
-                       "action": "route", "outbound": localDirectTag]),
+                       "action": "route", "outbound": localRouteTag]),
                 route(["action": "reject"])
             ]
         }
@@ -354,7 +413,8 @@ enum SingBoxConfigurationGenerator {
     private static func redirectRules(
         configuration: RoutingConfiguration,
         enabledApps: [RoutedApplication],
-        localNetworks: [LocalIPv4Network]
+        localNetworks: [LocalIPv4Network],
+        localRouteTag: String
     ) throws -> [[String: Any]] {
         var rules: [[String: Any]] = []
         for redirect in configuration.redirects where redirect.enabled {
@@ -373,7 +433,8 @@ enum SingBoxConfigurationGenerator {
             rules.append([
                 "process_path_regex": processPatterns, "domain": [domain],
                 "port": [redirect.sourcePort], "network": "tcp",
-                "action": "route", "outbound": localOutboundTag(for: target, networks: localNetworks),
+                "action": "route", "outbound": localOutboundTag(for: target, networks: localNetworks,
+                                                                  fallback: localRouteTag),
                 "override_address": target, "override_port": redirect.targetPort
             ])
             rules.append([
@@ -384,12 +445,85 @@ enum SingBoxConfigurationGenerator {
         return rules
     }
 
+    private static func applicationRules(
+        _ applications: [RoutedApplication], configuration: RoutingConfiguration, availableTags: Set<String>
+    ) throws -> (routes: [[String: Any]], blocks: [[String: Any]]) {
+        var byOutbound: [String: [RoutedApplication]] = [:]
+        var localOnly: [RoutedApplication] = []
+        var localNetwork: [RoutedApplication] = []
+        var blocked: [RoutedApplication] = []
+        for app in applications {
+            guard !app.executablePath.isEmpty else { throw RoutingConfigurationError.noExecutable(app.name) }
+            guard let profileID = effectiveProfileID(for: app, configuration: configuration) else { continue }
+            guard let profile = configuration.profiles.first(where: { $0.id == profileID }) else {
+                throw RoutingConfigurationError.missingProfile(app.name)
+            }
+            switch profile.kind {
+            case .block: blocked.append(app)
+            case .localOnly: localOnly.append(app)
+            case .localNetwork: localNetwork.append(app)
+            case .outbound:
+                let tag = profile.outboundTag.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !tag.isEmpty else { throw RoutingConfigurationError.missingOutbound(profile.name) }
+                guard availableTags.contains(tag) else { throw RoutingConfigurationError.unknownOutbound(tag) }
+                byOutbound[tag, default: []].append(app)
+            }
+        }
+        var routes = localAccessRules(localOnlyApps: localOnly, localNetworkApps: localNetwork,
+                                      additionalLocalApps: byOutbound.values.flatMap { $0 }, localRouteTag: localDirectTag)
+        for tag in byOutbound.keys.sorted() {
+            routes.append(["process_path_regex": byOutbound[tag, default: []].flatMap(processPathPatterns).sorted(),
+                           "action": "route", "outbound": tag])
+        }
+        let blocks: [[String: Any]] = blocked.isEmpty ? [] : [
+            ["process_path_regex": blocked.flatMap(processPathPatterns).sorted(), "action": "reject"]
+        ]
+        return (routes, blocks)
+    }
+
+    private static func savedIPRules(
+        configuration: RoutingConfiguration, availableTags: Set<String>
+    ) throws -> (blocks: [[String: Any]], personal: [[String: Any]], group: [[String: Any]]) {
+        var blocks: [[String: Any]] = []
+        var personal: [[String: Any]] = []
+        var group: [[String: Any]] = []
+        for entry in configuration.savedIPRoutes where entry.enabled {
+            guard let id = configuration.effectiveProfileID(groupID: entry.groupID, profileID: entry.profileID) else { continue }
+            guard SavedIPRoute.isIPv4(entry.address),
+                  let profile = configuration.profiles.first(where: { $0.id == id }) else {
+                throw RoutingConfigurationError.missingProfile(entry.address)
+            }
+            let match: [String: Any] = ["inbound": [managedInboundTag], "ip_cidr": [entry.address + "/32"]]
+            let rules: [[String: Any]]
+            switch profile.kind {
+            case .block:
+                blocks.append(match.merging(["action": "reject"]) { _, value in value })
+                continue
+            case .outbound:
+                let tag = profile.outboundTag.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard availableTags.contains(tag) else { throw RoutingConfigurationError.unknownOutbound(tag) }
+                rules = [match.merging(["action": "route", "outbound": tag]) { _, value in value }]
+            case .localOnly, .localNetwork:
+                let allowed = profile.kind == .localOnly
+                    ? ["127.0.0.0/8"]
+                    : ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "224.0.0.0/4"]
+                rules = [
+                    ["type": "logical", "mode": "and", "rules": [match, ["ip_cidr": allowed]],
+                     "action": "route", "outbound": localDirectTag],
+                    match.merging(["action": "reject"]) { _, value in value }
+                ]
+            }
+            if entry.profileID == nil { group.append(contentsOf: rules) }
+            else { personal.append(contentsOf: rules) }
+        }
+        return (blocks, personal, group)
+    }
+
     private static func localAccessRules(
-        blockedApps: [RoutedApplication],
         localOnlyApps: [RoutedApplication],
         localNetworkApps: [RoutedApplication],
         additionalLocalApps: [RoutedApplication],
-        localNetworks: [LocalIPv4Network]
+        localRouteTag: String
     ) -> [[String: Any]] {
         var rules: [[String: Any]] = []
         func patterns(_ apps: [RoutedApplication]) -> [String] {
@@ -399,23 +533,20 @@ enum SingBoxConfigurationGenerator {
             rules.append([
                 "process_path_regex": patterns(additionalLocalApps),
                 "ip_cidr": ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "224.0.0.251/32"],
-                "action": "route", "outbound": localDirectTag
+                "action": "route", "outbound": localRouteTag
             ])
         }
         if !localOnlyApps.isEmpty {
-            rules.append(["process_path_regex": patterns(localOnlyApps), "ip_cidr": ["127.0.0.0/8", "::1/128"], "action": "route", "outbound": localDirectTag])
+            rules.append(["process_path_regex": patterns(localOnlyApps), "ip_cidr": ["127.0.0.0/8", "::1/128"], "action": "route", "outbound": localRouteTag])
             rules.append(["process_path_regex": patterns(localOnlyApps), "action": "reject"])
         }
         if !localNetworkApps.isEmpty {
             rules.append([
                 "process_path_regex": patterns(localNetworkApps),
                 "ip_cidr": ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "224.0.0.251/32", "::1/128", "fc00::/7", "fe80::/10", "ff02::fb/128"],
-                "action": "route", "outbound": localDirectTag
+                "action": "route", "outbound": localRouteTag
             ])
             rules.append(["process_path_regex": patterns(localNetworkApps), "action": "reject"])
-        }
-        if !blockedApps.isEmpty {
-            rules.append(["process_path_regex": patterns(blockedApps), "action": "reject"])
         }
         return rules
     }
@@ -423,9 +554,11 @@ enum SingBoxConfigurationGenerator {
     private static func savedProcessRules(
         configuration: RoutingConfiguration,
         availableTags: Set<String>,
-        localNetworks: [LocalIPv4Network]
-    ) throws -> [[String: Any]] {
+        localNetworks: [LocalIPv4Network],
+        localRouteTag: String
+    ) throws -> (routes: [[String: Any]], blocks: [[String: Any]]) {
         var rules: [[String: Any]] = []
+        var blocks: [[String: Any]] = []
         let privateIPv4 = ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12",
                            "192.168.0.0/16", "169.254.0.0/16", "224.0.0.251/32"]
         for choice in configuration.savedProcessRoutes where choice.enabled {
@@ -458,15 +591,24 @@ enum SingBoxConfigurationGenerator {
                         allowPrivateIPv4 = true
                     }
                 } else {
-                    route = defaultRoute(for: configuration)
-                    allowPrivateIPv4 = choice.allowLocalNetwork
+                    if choice.allowLocalNetwork {
+                        rules.append(process.merging(["ip_cidr": privateIPv4, "action": "route",
+                                                      "outbound": localRouteTag]) { _, new in new })
+                    }
+                    continue
+                }
+            }
+            if localNetworkOnly {
+                allowPrivateIPv4 = true
+            } else {
+                switch route {
+                case .outbound: allowPrivateIPv4 = true
+                case .localOnly, .block: allowPrivateIPv4 = false
                 }
             }
             if allowPrivateIPv4 {
                 rules.append(process.merging(["ip_cidr": privateIPv4, "action": "route",
-                                              "outbound": localDirectTag]) { _, new in new })
-            } else if route != .localOnly {
-                rules.append(process.merging(["ip_cidr": privateIPv4, "action": "reject"]) { _, new in new })
+                                              "outbound": localRouteTag]) { _, new in new })
             }
             if localNetworkOnly {
                 rules.append(process.merging(["action": "reject"]) { _, new in new })
@@ -474,23 +616,26 @@ enum SingBoxConfigurationGenerator {
             }
             switch route {
             case .outbound(let tag):
-                guard availableTags.contains(tag) else { throw RoutingConfigurationError.unknownOutbound(tag) }
+                guard availableTags.contains(tag) || tag == localRouteTag else {
+                    throw RoutingConfigurationError.unknownOutbound(tag)
+                }
                 rules.append(process.merging(["action": "route", "outbound": tag]) { _, new in new })
             case .localOnly:
                 rules.append(process.merging(["ip_cidr": ["127.0.0.0/8"], "action": "route",
-                                              "outbound": localDirectTag]) { _, new in new })
+                                              "outbound": localRouteTag]) { _, new in new })
                 rules.append(process.merging(["action": "reject"]) { _, new in new })
             case .block:
-                rules.append(process.merging(["action": "reject"]) { _, new in new })
+                blocks.append(process.merging(["action": "reject"]) { _, new in new })
             }
         }
-        return rules
+        return (rules, blocks)
     }
 
     private static func commandRules(
         configuration: RoutingConfiguration,
         availableTags: Set<String>,
-        localNetworks: [LocalIPv4Network]
+        localNetworks: [LocalIPv4Network],
+        localRouteTag: String
     ) throws -> [[String: Any]] {
         var rules: [[String: Any]] = []
         let privateIPv4 = ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12",
@@ -511,17 +656,17 @@ enum SingBoxConfigurationGenerator {
             } else {
                 profile = nil
             }
-            if command.allowLocalNetwork || profile?.kind == .localNetwork {
+            guard let profile else { continue }
+            if profile.kind == .localNetwork || profile.kind == .outbound {
                 for network in localNetworks {
                     rules.append(process.merging([
                         "ip_cidr": [network.cidr], "action": "route", "outbound": network.outboundTag
                     ]) { _, new in new })
                 }
                 rules.append(process.merging([
-                    "ip_cidr": privateIPv4, "action": "route", "outbound": localDirectTag
+                    "ip_cidr": privateIPv4, "action": "route", "outbound": localRouteTag
                 ]) { _, new in new })
             }
-            guard let profile else { continue }
             switch profile.kind {
             case .outbound:
                 let tag = profile.outboundTag.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -530,7 +675,7 @@ enum SingBoxConfigurationGenerator {
             case .localOnly:
                 if !command.allowLocalNetwork {
                     rules.append(process.merging([
-                        "ip_cidr": ["127.0.0.0/8"], "action": "route", "outbound": localDirectTag
+                        "ip_cidr": ["127.0.0.0/8"], "action": "route", "outbound": localRouteTag
                     ]) { _, new in new })
                 }
                 rules.append(process.merging(["action": "reject"]) { _, new in new })
@@ -543,51 +688,63 @@ enum SingBoxConfigurationGenerator {
         return rules
     }
 
+    private typealias ChildCommandRule = (parentID: UUID, rule: [String: Any])
+
     private static func childCommandRules(
         configuration: RoutingConfiguration,
         availableTags: Set<String>,
-        localNetworks: [LocalIPv4Network]
-    ) throws -> [[String: Any]] {
-        var rules: [[String: Any]] = []
+        localRouteTag: String
+    ) throws -> (routes: [ChildCommandRule], blocks: [ChildCommandRule]) {
+        var rules: [ChildCommandRule] = []
+        var blocks: [ChildCommandRule] = []
         let privateIPv4 = ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12",
                            "192.168.0.0/16", "169.254.0.0/16", "224.0.0.251/32"]
         for choice in configuration.childCommandChoices {
             let app = configuration.applications.first(where: {
-                $0.id == choice.applicationID && $0.enabled && $0.askChildCommands
+                $0.id == choice.applicationID && $0.enabled
             })
             let saved = configuration.savedProcessRoutes.first(where: {
-                $0.id == choice.applicationID && $0.enabled && $0.askChildCommands
+                $0.id == choice.applicationID && $0.enabled
             })
             guard app != nil || saved != nil else { continue }
-            let path = URL(fileURLWithPath: choice.executablePath).standardizedFileURL.path
-            let condition: [String: Any] = ["process_path": [path],
+            let condition: [String: Any] = ["process_path": executablePathAliases(choice.executablePath),
                                             "ancestor_process_path_regex": app.map(processPathPatterns(for:)) ?? saved.map(processPathPatterns(for:)) ?? []]
-            if choice.allowLocalNetwork ?? (app?.allowLocalNetwork == true || saved?.allowLocalNetwork == true) {
-                rules.append(condition.merging(["ip_cidr": privateIPv4, "action": "route",
-                                                "outbound": localDirectTag]) { _, new in new })
-            } else if choice.route != .localOnly {
-                rules.append(condition.merging(["ip_cidr": privateIPv4, "action": "reject"]) { _, new in new })
+            func childRule(_ action: [String: Any]) -> ChildCommandRule {
+                (parentID: choice.applicationID, rule: condition.merging(action) { _, value in value })
+            }
+            let directLocal: Bool
+            switch choice.route {
+            case .outbound: directLocal = true
+            case .localOnly, .block: directLocal = false
+            }
+            if directLocal {
+                rules.append(childRule(["ip_cidr": privateIPv4, "action": "route",
+                                                "outbound": localRouteTag]))
             }
             switch choice.route {
             case .outbound(let tag):
-                guard availableTags.contains(tag) else { throw RoutingConfigurationError.unknownOutbound(tag) }
-                rules.append(condition.merging(["action": "route", "outbound": tag]) { _, new in new })
+                guard availableTags.contains(tag) || tag == localRouteTag else {
+                    throw RoutingConfigurationError.unknownOutbound(tag)
+                }
+                rules.append(childRule(["action": "route", "outbound": tag]))
             case .localOnly:
-                rules.append(condition.merging(["ip_cidr": ["127.0.0.0/8"], "action": "route",
-                                                "outbound": localDirectTag]) { _, new in new })
-                rules.append(condition.merging(["action": "reject"]) { _, new in new })
+                rules.append(childRule(["ip_cidr": ["127.0.0.0/8"], "action": "route",
+                                                "outbound": localRouteTag]))
+                rules.append(childRule(["action": "reject"]))
             case .block:
-                rules.append(condition.merging(["action": "reject"]) { _, new in new })
+                blocks.append(childRule(["action": "reject"]))
             }
         }
-        return rules
+        return (rules, blocks)
     }
 
-    private static func localOutboundTag(for target: String, networks: [LocalIPv4Network]) -> String {
+    private static func localOutboundTag(
+        for target: String, networks: [LocalIPv4Network], fallback: String
+    ) -> String {
         let parts = target.split(separator: ".").compactMap { UInt8($0) }
-        guard parts.count == 4 else { return localDirectTag }
+        guard parts.count == 4 else { return fallback }
         let address = parts.reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
-        return networks.first(where: { $0.contains(address) })?.outboundTag ?? localDirectTag
+        return networks.first(where: { $0.contains(address) })?.outboundTag ?? fallback
     }
 
     private static func processPathPatterns(for app: RoutedApplication) -> [String] {
@@ -603,10 +760,32 @@ enum SingBoxConfigurationGenerator {
     }
 
     private static func processPathPatterns(for route: SavedProcessRoute) -> [String] {
-        let url = URL(fileURLWithPath: route.executablePath).standardizedFileURL
-        return Array(Set([url.path, url.resolvingSymlinksInPath().path])).sorted().map {
+        exactExecutablePathPatterns(route.executablePath)
+    }
+
+    private static func exactExecutablePathPatterns(_ path: String) -> [String] {
+        executablePathAliases(path).map {
             "^" + NSRegularExpression.escapedPattern(for: $0) + "$"
         }
+    }
+
+    private static func savedProcessDisplayName(_ path: String) -> String {
+        let executable = URL(fileURLWithPath: path).standardizedFileURL
+        let macOS = executable.deletingLastPathComponent()
+        let contents = macOS.deletingLastPathComponent()
+        let directory = contents.deletingLastPathComponent()
+        guard macOS.lastPathComponent == "MacOS", contents.lastPathComponent == "Contents",
+              directory.pathExtension == "app", let bundle = Bundle(url: directory),
+              bundle.executableURL?.resolvingSymlinksInPath() == executable.resolvingSymlinksInPath() else {
+            return executable.lastPathComponent
+        }
+        return (bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
+            ?? directory.deletingPathExtension().lastPathComponent
+    }
+
+    private static func executablePathAliases(_ path: String) -> [String] {
+        let url = URL(fileURLWithPath: path).standardizedFileURL
+        return Array(Set([url.path, url.resolvingSymlinksInPath().path])).sorted()
     }
 
     private static func isPrivateTarget(_ value: String) -> Bool {
@@ -617,11 +796,7 @@ enum SingBoxConfigurationGenerator {
     }
 
     static func effectiveProfileID(for app: RoutedApplication, configuration: RoutingConfiguration) -> UUID? {
-        if let groupID = app.groupID,
-           let group = configuration.groups.first(where: { $0.id == groupID }) {
-            return group.usesIndividualRoutes ? app.profileID : group.profileID
-        }
-        return app.profileID
+        configuration.effectiveProfileID(groupID: app.groupID, profileID: app.profileID)
     }
 
     private static func parseRoot(_ json: String) throws -> [String: Any] {

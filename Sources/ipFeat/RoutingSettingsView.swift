@@ -44,6 +44,10 @@ struct RoutingSettingsView: View {
     @State private var isRedirectsExpanded = false
     @State private var isDomainsExpanded = false
     @State private var domainSearch = ""
+    @State private var isIPRoutesExpanded = false
+    @State private var ipRouteSearch = ""
+    @State private var editingIPRoute: SavedIPRoute?
+    @State private var ipRouteError: String?
     @State private var programSearch = ""
     @State private var editingDomainRule: DomainRouteRule?
     @State private var editingGroupID: UUID?
@@ -66,6 +70,8 @@ struct RoutingSettingsView: View {
                     Divider()
                     domainsSection
                     Divider()
+                    ipRoutesSection
+                    Divider()
                     applicationsSection
                     Divider()
                     redirectsSection
@@ -81,6 +87,12 @@ struct RoutingSettingsView: View {
                                      ($0, store.configuration.outboundDisplayName(for: $0))
                                  })) { updated in
                 try store.saveDomainRule(updated)
+            }
+        }
+        .sheet(item: $editingIPRoute) { route in
+            IPRouteEditorView(route: route, groups: store.configuration.groups, profiles: store.configuration.profiles) {
+                try store.saveSavedIPRoute($0)
+                ipRouteError = nil
             }
         }
         .onAppear {
@@ -158,9 +170,72 @@ struct RoutingSettingsView: View {
                         }.buttonStyle(.borderless)
                     }
                 }
-                Text("Rules apply to every program before its normal route. A blocked program stays blocked. More specific domains win. Install patch 1.14.4-10 for process prompts on local IPv4. Only IPv4 connections are routed.")
+                Text("Rules apply to every program before its normal route. A blocked program stays blocked. More specific domains win. Patch 1.14.4-17 can optionally prompt for every intercepted connection. Only IPv4 connections are routed.")
                     .font(.caption).foregroundStyle(.secondary)
             }
+        }
+    }
+
+    private var ipRoutesSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                categoryDisclosureButton(isExpanded: $isIPRoutesExpanded, title: "IP routes")
+                Text("IP routes").font(.headline)
+                Spacer()
+                Button("Add IP route", systemImage: "plus") {
+                    editingIPRoute = SavedIPRoute(address: "")
+                    isIPRoutesExpanded = true
+                }
+            }
+            if isIPRoutesExpanded {
+                TextField("Search IP addresses", text: $ipRouteSearch)
+                    .textFieldStyle(.roundedBorder)
+                if let ipRouteError {
+                    Text(ipRouteError).font(.caption).foregroundStyle(.red)
+                }
+                let visible = store.configuration.savedIPRoutes
+                    .filter { ipRouteSearch.isEmpty || $0.address.contains(ipRouteSearch) }
+                    .sorted { $0.address.localizedStandardCompare($1.address) == .orderedAscending }
+                if visible.isEmpty {
+                    Text(LocalizedStringKey(ipRouteSearch.isEmpty ? "No saved IP routes" : "No matching IP addresses"))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                ForEach(visible) { route in
+                    savedIPRow(route)
+                }
+            }
+        }
+    }
+
+    private func savedIPRow(_ route: SavedIPRoute) -> some View {
+        let configuration = store.configuration
+        let profileID = configuration.effectiveProfileID(groupID: route.groupID, profileID: route.profileID)
+        let profile = configuration.profiles.first { $0.id == profileID }
+        let group = configuration.groups.first { $0.id == route.groupID }
+        return HStack {
+            Toggle("Enable route", isOn: Binding(
+                get: { store.configuration.savedIPRoutes.first(where: { $0.id == route.id })?.enabled ?? false },
+                set: { enabled in
+                    do {
+                        try store.setSavedIPRouteEnabled(route.id, enabled: enabled)
+                        ipRouteError = nil
+                    } catch { ipRouteError = error.localizedDescription }
+                }
+            )).labelsHidden()
+            Text(route.address).font(.body.monospaced()).textSelection(.enabled)
+            Image(systemName: "arrow.right").foregroundStyle(.secondary)
+            Text(profile?.displayName ?? defaultRouteTitle)
+            if let group {
+                Text(group.displayName).font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button("Edit") { editingIPRoute = route }
+            Button("Delete", systemImage: "trash", role: .destructive) {
+                store.removeSavedIPRoute(route.id)
+                ipRouteError = nil
+            }
+            .labelStyle(.iconOnly)
+            .buttonStyle(.borderless)
         }
     }
 
@@ -220,9 +295,11 @@ struct RoutingSettingsView: View {
             Text("The WebKit networking process can serve pages from multiple apps. This profile applies to all of them when no more specific process rule matches. New connections use the changed route; an unpatched engine may restart.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
-            Toggle("Ask for a route for unlisted processes", isOn: .constant(true))
-                .disabled(true)
-            Text("At the first IPv4 connection of an unlisted app, command or background process, including local networks. Save route adds a permanent rule; Use once applies only to this launch. Requires patch 1.14.4-10. After 20 seconds without an answer, the connection is blocked; the window stays open for later connections.")
+            Toggle("Ask for a route for unlisted processes", isOn: Binding(
+                get: { store.configuration.askUnknownProcesses },
+                set: { store.setAskUnknownProcesses($0) }
+            ))
+            Text("The first intercepted IPv4 flow opens prompt settings. Unknown, local, unidentified and every-connection prompts remain configurable in sing-box settings. Requires patch 1.14.4-17.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
@@ -440,6 +517,9 @@ struct RoutingSettingsView: View {
             .sorted { processName($0).localizedStandardCompare(processName($1)) == .orderedAscending }
         let entries = (members.map(GroupEntry.application) + routes.map(GroupEntry.process))
             .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        let appCount = store.configuration.applications.filter { $0.groupID == group.id }.count
+        let processCount = store.configuration.savedProcessRoutes.filter { $0.groupID == group.id }.count
+        let entryCount = appCount + processCount
         let isCollapsed = !expandedGroupIDs.contains(group.id) && (programSearch.isEmpty || entries.isEmpty)
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
@@ -457,7 +537,7 @@ struct RoutingSettingsView: View {
                     .font(.headline)
                     .foregroundStyle(group.color.displayColor)
                     .lineLimit(1)
-                Text("\(store.configuration.applications.filter { $0.groupID == group.id }.count + store.configuration.savedProcessRoutes.filter { $0.groupID == group.id }.count)")
+                Text("\(entryCount)")
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
                 Text(groupRouteTitle(group))
@@ -496,7 +576,7 @@ struct RoutingSettingsView: View {
                 }
             }
             if !isCollapsed {
-                if members.isEmpty && routes.isEmpty { emptyHint("Добавьте программы в группу.") }
+                if entries.isEmpty { emptyHint("Добавьте программы в группу.") }
                 LazyVStack(alignment: .leading, spacing: 8) {
                     ForEach(entries) { entry in
                         switch entry {
@@ -568,14 +648,15 @@ struct RoutingSettingsView: View {
                 set: { store.setProcessRouteChildPrompt(route.id, enabled: $0) }
             ))
             .controlSize(.small)
-            Toggle("Allow local networks directly", isOn: Binding(
-                get: { store.configuration.savedProcessRoutes.first(where: { $0.id == route.id })?.allowLocalNetwork ?? false },
-                set: { store.setProcessRouteLocalAccess(route.id, enabled: $0) }
-            ))
-            .controlSize(.small)
-            if route.askChildCommands {
-                childCommandChoicesView(parentID: route.id)
+            .help("On uses routes saved for this parent. Off uses routes from the shared list.")
+            if (LocalSingBoxPatch.activeRevision ?? LocalSingBoxPatch.latestRevision) < 20 {
+                Toggle("Allow local networks directly", isOn: Binding(
+                    get: { store.configuration.savedProcessRoutes.first(where: { $0.id == route.id })?.allowLocalNetwork ?? false },
+                    set: { store.setProcessRouteLocalAccess(route.id, enabled: $0) }
+                ))
+                .controlSize(.small)
             }
+            childCommandChoicesView(parentID: route.id, promptsEnabled: route.askChildCommands)
             if !FileManager.default.isExecutableFile(atPath: route.executablePath) {
                 Button("Locate executable…") { chooseProcessRouteReplacement(for: route) }
                     .font(.caption)
@@ -719,7 +800,7 @@ struct RoutingSettingsView: View {
             }
             Text(group.usesIndividualRoutes
                  ? "Each member keeps its own route."
-                 : "The group route applies to every member.")
+                 : "The group route applies to apps and IPs without a personal profile.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
@@ -802,30 +883,28 @@ struct RoutingSettingsView: View {
                         Text(group.displayName).tag(Optional(group.id))
                     }
                 }
-                if application.groupID == nil || store.configuration.groups.first(where: {
-                    $0.id == application.groupID
-                })?.usesIndividualRoutes == true {
-                    Picker("Личный профиль", selection: applicationBinding(application, \.profileID)) {
-                        Text("Общий маршрут").tag(UUID?.none)
-                        ForEach(store.configuration.profiles) { profile in
-                            Text(profile.displayName).tag(Optional(profile.id))
-                        }
+                Picker("Личный профиль", selection: applicationBinding(application, \.profileID)) {
+                    Text("Общий маршрут").tag(UUID?.none)
+                    ForEach(store.configuration.profiles) { profile in
+                        Text(profile.displayName).tag(Optional(profile.id))
                     }
                 }
                 Toggle("Запускать после готовности сети", isOn: applicationBinding(application, \.launchAfterEngineReady))
             }
             .controlSize(.small)
 
-            Toggle("Доступ к локальной сети напрямую", isOn: applicationBinding(application, \.allowLocalNetwork))
-                .controlSize(.small)
-                .help("Для этой программы локальные IPv4 идут через сеть Mac при любом выбранном маршруте. Публичные адреса следуют маршруту программы или группы.")
+            if (LocalSingBoxPatch.activeRevision ?? LocalSingBoxPatch.latestRevision) < 20 {
+                Toggle("Доступ к локальной сети напрямую", isOn: applicationBinding(application, \.allowLocalNetwork))
+                    .controlSize(.small)
+                    .help("Для этой программы локальные IPv4 идут через сеть Mac при любом выбранном маршруте. Публичные адреса следуют маршруту программы или группы.")
+            }
 
             if application.bundleIdentifier != RoutingStore.selfBundleIdentifier {
                 Toggle("Спрашивать маршрут для дочерних команд", isOn: applicationBinding(application, \.askChildCommands))
+                    .toggleStyle(.checkbox)
                     .controlSize(.small)
-                if application.askChildCommands {
-                    childCommandChoicesView(parentID: application.id)
-                }
+                    .help("On uses routes saved for this parent. Off uses routes from the shared list.")
+                childCommandChoicesView(parentID: application.id, promptsEnabled: application.askChildCommands)
             }
 
         }
@@ -833,10 +912,12 @@ struct RoutingSettingsView: View {
         .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
     }
 
-    private func childCommandChoicesView(parentID: UUID) -> some View {
+    private func childCommandChoicesView(parentID: UUID, promptsEnabled: Bool) -> some View {
         VStack(alignment: .leading, spacing: 5) {
-            Text("At the first IPv4 connection of an unknown child process, ipFeat asks for its route and saves the answer.")
-                .font(.caption).foregroundStyle(.secondary)
+            if promptsEnabled {
+                Text("At the first IPv4 connection of an unknown child process, ipFeat asks for its route and saves the answer.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             ForEach(store.configuration.childCommandChoices
                 .filter { $0.applicationID == parentID }
                 .sorted { URL(fileURLWithPath: $0.executablePath).lastPathComponent.localizedStandardCompare(
@@ -852,16 +933,21 @@ struct RoutingSettingsView: View {
                         ForEach(store.outboundTags, id: \.self) { tag in
                             Text(store.configuration.outboundDisplayName(for: tag)).tag(DefaultRoute.outbound(tag))
                         }
+                        if choice.route == .outbound(SingBoxConfigurationGenerator.localDirectTag) {
+                            Text("Direct local route").tag(choice.route)
+                        }
                         Text("This Mac only").tag(DefaultRoute.localOnly)
                         Text("No network").tag(DefaultRoute.block)
                     }
-                    Toggle("Local networks", isOn: Binding(
-                        get: { store.configuration.childCommandChoices.first(where: { $0.id == choice.id })?.allowLocalNetwork ?? true },
-                        set: { store.saveChildCommandChoice(applicationID: parentID,
-                                                             executablePath: choice.executablePath,
-                                                             route: choice.route, allowLocalNetwork: $0) }
-                    ))
-                    .controlSize(.small)
+                    if (LocalSingBoxPatch.activeRevision ?? LocalSingBoxPatch.latestRevision) < 20 {
+                        Toggle("Local networks", isOn: Binding(
+                            get: { store.configuration.childCommandChoices.first(where: { $0.id == choice.id })?.allowLocalNetwork ?? true },
+                            set: { store.saveChildCommandChoice(applicationID: parentID,
+                                                                 executablePath: choice.executablePath,
+                                                                 route: choice.route, allowLocalNetwork: $0) }
+                        ))
+                        .controlSize(.small)
+                    }
                     Button(role: .destructive) { store.removeChildCommandChoice(choice) } label: {
                         Image(systemName: "trash")
                     }.buttonStyle(.borderless)
