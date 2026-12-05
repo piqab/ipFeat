@@ -30,7 +30,7 @@ cp -R "$ROOT_DIR/scripts/service/." "$CONTENTS_DIR/Resources/scripts/service/"
 chmod +x "$CONTENTS_DIR/Resources/scripts/install-patched-engine.sh"
 chmod +x "$CONTENTS_DIR/Resources/scripts/install-network-service.sh" "$CONTENTS_DIR/Resources/scripts/uninstall-network-service.sh"
 mkdir -p "$CONTENTS_DIR/Resources/engines"
-for revision in {7..25}; do
+for revision in {7..28}; do
     name="sing-box-1.14.4-ipfeat-$revision"
     patch_binary="$CONTENTS_DIR/Resources/engines/$name"
     if [[ -n "${IPFEAT_PATCHED_BINARIES:-}" ]]; then

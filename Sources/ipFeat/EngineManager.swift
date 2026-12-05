@@ -48,7 +48,7 @@ private struct EnginePolicyRecord: Codable {
 }
 
 enum LocalSingBoxPatch {
-    static let latestRevision = 25
+    static let latestRevision = 28
     static let currentPath = "/Library/Application Support/ipFeat/engines/current"
     private static let engineDirectory = "/Library/Application Support/ipFeat/engines"
 

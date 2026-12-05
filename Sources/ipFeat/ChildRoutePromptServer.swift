@@ -22,7 +22,7 @@ final class ChildRoutePromptServer {
             case "child":
                 guard let id = request.application_id else { return nil }
                 parentID = id
-            case "shared_child":
+            case "shared_child", "local":
                 parentID = nil
             default:
                 return nil
@@ -32,7 +32,7 @@ final class ChildRoutePromptServer {
         }
 
         func matchesSavedRoute(_ other: Self) -> Bool {
-            parentID == other.parentID && commandPath == other.commandPath
+            parentID == other.parentID && commandPath == other.commandPath && isLocal == other.isLocal
         }
     }
 
@@ -45,6 +45,7 @@ final class ChildRoutePromptServer {
         let parent_path: String?
         let destination: String?
         let local_destination: Bool?
+        let local_decision: Bool?
         let every_connection: Bool?
     }
 
@@ -307,7 +308,16 @@ final class ChildRoutePromptServer {
             complete("reject", false)
             return
         }
-        if !isEvery, request.kind == "child", let appID {
+        let separateLocal = request.local_decision == true
+        if separateLocal, !isUnattributed {
+            let localParentID = request.kind == "child" ? appID : nil
+            let permission = LocalNetworkPermission(parentID: localParentID, executablePath: request.command_path)
+            if store.configuration.localNetworkPermissions.contains(permission) {
+                complete(SingBoxConfigurationGenerator.localDirectTag, true)
+                return
+            }
+        }
+        if !separateLocal, !isEvery, request.kind == "child", let appID {
             let executable = URL(fileURLWithPath: request.command_path).standardizedFileURL.resolvingSymlinksInPath()
             if let saved = store.configuration.childCommandChoices.first(where: {
                 $0.applicationID == appID &&
@@ -327,7 +337,13 @@ final class ChildRoutePromptServer {
                                           : isUnattributed ? "Unidentified IPv4 connection"
                                           : isEvery ? "Route for every connection"
                                           : isUnknown ? "Route for an unlisted process" : "Child command route")
-        let detail = isSharedChild
+        let detail = separateLocal && !isUnattributed
+            ? String(format: AppLanguage.localized("%@ opened a local connection to %@. Saving local access keeps the Internet route."), processName,
+                     request.destination ?? AppLanguage.localized("Unknown destination"))
+            : request.kind == "local"
+            ? String(format: AppLanguage.localized("%@ opened a local connection to %@. Saving adds this command to the shared list."),
+                     processName, request.destination ?? AppLanguage.localized("Unknown destination"))
+            : isSharedChild
             ? String(format: AppLanguage.localized("%@ from %@ connected to %@. Saving adds this command to the shared list."),
                      processName, parentName, request.destination ?? AppLanguage.localized("Unknown destination"))
             : isLocalChild
@@ -343,7 +359,7 @@ final class ChildRoutePromptServer {
         var options = store.outboundTags.map {
             RoutePromptOption(label: store.configuration.outboundDisplayName(for: $0), route: .outbound($0))
         } + [RoutePromptOption(label: RoutingProfile.block.displayName, route: .block)]
-        if isLocalChild {
+        if separateLocal || isLocalChild || request.kind == "local" {
             let direct = store.outboundTags.contains("direct") ? "direct" : SingBoxConfigurationGenerator.localDirectTag
             options = [
                 RoutePromptOption(label: AppLanguage.localized("Direct local route"), route: .outbound(direct)),
@@ -366,10 +382,14 @@ final class ChildRoutePromptServer {
                 try self.store.saveIPRoute(destinationIP, route: route)
             }
             if case .selected(let selected, let allowLocal) = decision {
-                try self.store.savePromptRoute(applicationID: isUnknown || isSharedChild ? nil : appID,
-                                               executablePath: request.command_path,
-                                               route: selected, allowLocalNetwork: allowLocal,
-                                               forceSharedProcess: isSharedChild)
+                let parentID = isUnknown || isSharedChild ? nil : appID
+                if separateLocal, case .outbound = selected {
+                    try self.store.setLocalNetworkAccess(true, executablePath: request.command_path, parentID: parentID)
+                } else {
+                    try self.store.savePromptRoute(applicationID: parentID, executablePath: request.command_path,
+                                                   route: selected, allowLocalNetwork: allowLocal,
+                                                   forceSharedProcess: isSharedChild || (!separateLocal && request.kind == "local"))
+                }
                 if let childKey {
                     // A saved choice applies to this command's other pending destinations.
                     let matchingKeys = self.childReplies.keys.filter { $0 != childKey && $0.matchesSavedRoute(childKey) }
@@ -383,6 +403,7 @@ final class ChildRoutePromptServer {
                     !isEvery && $0.request.every_connection != true &&
                         $0.request.command_path == request.command_path &&
                         $0.request.kind == request.kind &&
+                        $0.request.local_destination == request.local_destination &&
                         (isSharedChild || $0.request.application_id == request.application_id)
                 }
                 let ids = Set(duplicates.map(\.id))

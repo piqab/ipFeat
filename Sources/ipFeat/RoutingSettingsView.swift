@@ -519,8 +519,13 @@ struct RoutingSettingsView: View {
             .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
         let appCount = store.configuration.applications.filter { $0.groupID == group.id }.count
         let processCount = store.configuration.savedProcessRoutes.filter { $0.groupID == group.id }.count
-        let entryCount = appCount + processCount
-        let isCollapsed = !expandedGroupIDs.contains(group.id) && (programSearch.isEmpty || entries.isEmpty)
+        let localPermissions = group.id == RoutingConfiguration.savedProcessGroupID
+            ? standaloneLocalPermissions : []
+        let localEntries = localPermissions.filter {
+            matchesSearch(URL(fileURLWithPath: $0.executablePath).lastPathComponent, path: $0.executablePath, query: query)
+        }
+        let entryCount = appCount + processCount + localPermissions.count
+        let isCollapsed = !expandedGroupIDs.contains(group.id) && (programSearch.isEmpty || (entries.isEmpty && localEntries.isEmpty))
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 Button {
@@ -576,7 +581,7 @@ struct RoutingSettingsView: View {
                 }
             }
             if !isCollapsed {
-                if entries.isEmpty { emptyHint("Добавьте программы в группу.") }
+                if entries.isEmpty && localEntries.isEmpty { emptyHint("Добавьте программы в группу.") }
                 LazyVStack(alignment: .leading, spacing: 8) {
                     ForEach(entries) { entry in
                         switch entry {
@@ -585,12 +590,42 @@ struct RoutingSettingsView: View {
                         case .process(let route): savedProcessRow(route)
                         }
                     }
+                    ForEach(localEntries) { localPermissionRow($0) }
                 }
             }
         }
         .padding(12)
         .background(group.color.displayColor.opacity(0.07), in: RoundedRectangle(cornerRadius: 10))
         .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(group.color.displayColor.opacity(0.3)))
+    }
+
+    private var standaloneLocalPermissions: [LocalNetworkPermission] {
+        guard (LocalSingBoxPatch.activeRevision ?? LocalSingBoxPatch.latestRevision) >= 28 else { return [] }
+        let registered = Set((store.configuration.applications.map(\.executablePath)
+            + store.configuration.savedProcessRoutes.map(\.executablePath)).map {
+                LocalNetworkPermission(executablePath: $0)
+            })
+        return store.configuration.localNetworkPermissions.filter { $0.parentID == nil && !registered.contains($0) }
+    }
+
+    private func localPermissionRow(_ permission: LocalNetworkPermission) -> some View {
+        HStack {
+            Text(URL(fileURLWithPath: permission.executablePath).lastPathComponent)
+                .help(permission.executablePath)
+            localPermissionToggle(permission.executablePath, parentID: permission.parentID)
+        }
+        .controlSize(.small)
+    }
+
+    private func localPermissionToggle(_ path: String, parentID: UUID? = nil) -> some View {
+        let permission = LocalNetworkPermission(parentID: parentID, executablePath: path)
+        return Toggle("Доступ к локальной сети напрямую", isOn: Binding(
+            get: { store.configuration.localNetworkPermissions.contains(permission) },
+            set: { enabled in
+                do { try store.setLocalNetworkAccess(enabled, executablePath: path, parentID: parentID) }
+                catch { store.reportRuntimeError(error.localizedDescription) }
+            }
+        )).controlSize(.small)
     }
 
     private func savedProcessRow(_ route: SavedProcessRoute) -> some View {
@@ -649,7 +684,9 @@ struct RoutingSettingsView: View {
             ))
             .controlSize(.small)
             .help("On uses routes saved for this parent. Off uses routes from the shared list.")
-            if (LocalSingBoxPatch.activeRevision ?? LocalSingBoxPatch.latestRevision) < 20 {
+            if (LocalSingBoxPatch.activeRevision ?? LocalSingBoxPatch.latestRevision) >= 28 {
+                localPermissionToggle(route.executablePath)
+            } else if (LocalSingBoxPatch.activeRevision ?? LocalSingBoxPatch.latestRevision) < 20 {
                 Toggle("Allow local networks directly", isOn: Binding(
                     get: { store.configuration.savedProcessRoutes.first(where: { $0.id == route.id })?.allowLocalNetwork ?? false },
                     set: { store.setProcessRouteLocalAccess(route.id, enabled: $0) }
@@ -893,7 +930,9 @@ struct RoutingSettingsView: View {
             }
             .controlSize(.small)
 
-            if (LocalSingBoxPatch.activeRevision ?? LocalSingBoxPatch.latestRevision) < 20 {
+            if (LocalSingBoxPatch.activeRevision ?? LocalSingBoxPatch.latestRevision) >= 28 {
+                localPermissionToggle(application.executablePath)
+            } else if (LocalSingBoxPatch.activeRevision ?? LocalSingBoxPatch.latestRevision) < 20 {
                 Toggle("Доступ к локальной сети напрямую", isOn: applicationBinding(application, \.allowLocalNetwork))
                     .controlSize(.small)
                     .help("Для этой программы локальные IPv4 идут через сеть Mac при любом выбранном маршруте. Публичные адреса следуют маршруту программы или группы.")
@@ -913,13 +952,18 @@ struct RoutingSettingsView: View {
     }
 
     private func childCommandChoicesView(parentID: UUID, promptsEnabled: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
+        let choices = store.configuration.childCommandChoices.filter { $0.applicationID == parentID }
+        let localOnlyPermissions = store.configuration.localNetworkPermissions.filter { permission in
+            permission.parentID == parentID && !choices.contains {
+                permission.matches(parentID: parentID, executablePath: $0.executablePath)
+            }
+        }
+        return VStack(alignment: .leading, spacing: 5) {
             if promptsEnabled {
                 Text("At the first IPv4 connection of an unknown child process, ipFeat asks for its route and saves the answer.")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            ForEach(store.configuration.childCommandChoices
-                .filter { $0.applicationID == parentID }
+            ForEach(choices
                 .sorted { URL(fileURLWithPath: $0.executablePath).lastPathComponent.localizedStandardCompare(
                     URL(fileURLWithPath: $1.executablePath).lastPathComponent) == .orderedAscending }) { choice in
                 HStack {
@@ -939,7 +983,9 @@ struct RoutingSettingsView: View {
                         Text("This Mac only").tag(DefaultRoute.localOnly)
                         Text("No network").tag(DefaultRoute.block)
                     }
-                    if (LocalSingBoxPatch.activeRevision ?? LocalSingBoxPatch.latestRevision) < 20 {
+                    if (LocalSingBoxPatch.activeRevision ?? LocalSingBoxPatch.latestRevision) >= 28 {
+                        localPermissionToggle(choice.executablePath, parentID: parentID)
+                    } else if (LocalSingBoxPatch.activeRevision ?? LocalSingBoxPatch.latestRevision) < 20 {
                         Toggle("Local networks", isOn: Binding(
                             get: { store.configuration.childCommandChoices.first(where: { $0.id == choice.id })?.allowLocalNetwork ?? true },
                             set: { store.saveChildCommandChoice(applicationID: parentID,
@@ -953,6 +999,9 @@ struct RoutingSettingsView: View {
                     }.buttonStyle(.borderless)
                 }
                 .controlSize(.small)
+            }
+            if (LocalSingBoxPatch.activeRevision ?? LocalSingBoxPatch.latestRevision) >= 28 {
+                ForEach(localOnlyPermissions) { localPermissionRow($0) }
             }
         }
     }

@@ -275,6 +275,22 @@ struct SavedIPRoute: Codable, Equatable, Identifiable, Sendable {
     }
 }
 
+struct LocalNetworkPermission: Codable, Equatable, Hashable, Identifiable, Sendable {
+    var parentID: UUID?
+    var executablePath: String
+
+    var id: Self { self }
+
+    init(parentID: UUID? = nil, executablePath: String) {
+        self.parentID = parentID
+        self.executablePath = URL(fileURLWithPath: executablePath).standardizedFileURL.resolvingSymlinksInPath().path
+    }
+
+    func matches(parentID: UUID?, executablePath: String) -> Bool {
+        self == Self(parentID: parentID, executablePath: executablePath)
+    }
+}
+
 struct RoutingConfiguration: Codable, Equatable, Sendable {
     static let savedProcessGroupID = UUID(uuidString: "8BB858BB-93AB-4D83-B325-26D45EF0B004")!
 
@@ -285,6 +301,7 @@ struct RoutingConfiguration: Codable, Equatable, Sendable {
     var childCommandChoices: [ChildCommandChoice] = []
     var savedProcessRoutes: [SavedProcessRoute] = []
     var savedIPRoutes: [SavedIPRoute] = []
+    var localNetworkPermissions: [LocalNetworkPermission] = []
     var savedProcessChildPromptsMigrated = false
     var singBoxAlwaysOn = true
     var serviceStartsAtBoot = true
@@ -357,6 +374,7 @@ struct RoutingConfiguration: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case profiles, groups, applications, commands, childCommandChoices, savedProcessRoutes, savedIPRoutes, savedProcessChildPromptsMigrated
+        case localNetworkPermissions
         case singBoxAlwaysOn, serviceStartsAtBoot
         case askUnknownProcesses, promptLocalIPv4Connections, controlUnattributedConnections
         case promptEveryConnection, interceptionPromptConfigured, dynamicLocalRouting, detailedNetworkLog
@@ -414,6 +432,11 @@ struct RoutingConfiguration: Codable, Equatable, Sendable {
         childCommandChoices = try values.decodeIfPresent([ChildCommandChoice].self, forKey: .childCommandChoices) ?? []
         savedProcessRoutes = try values.decodeIfPresent([SavedProcessRoute].self, forKey: .savedProcessRoutes) ?? []
         savedIPRoutes = try values.decodeIfPresent([SavedIPRoute].self, forKey: .savedIPRoutes) ?? []
+        localNetworkPermissions = try values.decodeIfPresent([LocalNetworkPermission].self, forKey: .localNetworkPermissions)
+            ?? (applications.filter(\.allowLocalNetwork).map { LocalNetworkPermission(executablePath: $0.executablePath) }
+                + childCommandChoices.filter { $0.allowLocalNetwork == true }.map {
+                    LocalNetworkPermission(parentID: $0.applicationID, executablePath: $0.executablePath)
+                })
         savedProcessChildPromptsMigrated = try values.decodeIfPresent(Bool.self, forKey: .savedProcessChildPromptsMigrated) ?? false
         singBoxAlwaysOn = try values.decodeIfPresent(Bool.self, forKey: .singBoxAlwaysOn) ?? true
         serviceStartsAtBoot = try values.decodeIfPresent(Bool.self, forKey: .serviceStartsAtBoot) ?? true

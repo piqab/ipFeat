@@ -905,6 +905,54 @@ final class SingBoxConfigurationTests: XCTestCase {
         })
     }
 
+    func testLocalPermissionsAreIndependentOfInternetRoutes() throws {
+        var configuration = RoutingConfiguration(mainConfigurationJSON: mainConfiguration, defaultRoute: .outbound("proxy-us"))
+        let parent = application(name: "Terminal", profileID: nil)
+        configuration.applications = [parent]
+        configuration.childCommandChoices = [
+            ChildCommandChoice(applicationID: parent.id, executablePath: "/usr/bin/ssh", route: .outbound("proxy-us"))
+        ]
+        configuration.localNetworkPermissions = [
+            LocalNetworkPermission(executablePath: parent.executablePath),
+            LocalNetworkPermission(parentID: parent.id, executablePath: "/usr/bin/ssh")
+        ]
+        let restored = try JSONDecoder().decode(RoutingConfiguration.self, from: JSONEncoder().encode(configuration))
+        XCTAssertEqual(restored.localNetworkPermissions, configuration.localNetworkPermissions)
+        XCTAssertEqual(restored.childCommandChoices, configuration.childCommandChoices)
+        let live = try SingBoxConfigurationGenerator.liveConfiguration(for: restored)
+        let policy = try XCTUnwrap(JSONSerialization.jsonObject(with: live.policy) as? [String: Any])
+        let permissions = try XCTUnwrap(policy["local_permissions"] as? [[String: String]])
+        XCTAssertTrue(permissions.contains(["parent_id": "", "process_path": parent.executablePath]))
+        XCTAssertTrue(permissions.contains(["parent_id": parent.id.uuidString, "process_path": "/usr/bin/ssh"]))
+        let rules = try XCTUnwrap(policy["rules"] as? [[String: Any]])
+        XCTAssertTrue(rules.contains {
+            ($0["process_path"] as? [String])?.contains("/usr/bin/ssh") == true
+                && ($0["outbound"] as? String) == "proxy-us"
+        })
+    }
+
+    func testLivePolicyUsesAttachedInterfacesWithoutInstallingLANRoutes() throws {
+        let en0 = try XCTUnwrap(LocalIPv4Network(interface: "en0", address: 0xc0a8_0bf5, mask: 0xffff_ff00))
+        let en6 = try XCTUnwrap(LocalIPv4Network(interface: "en6", address: 0xc0a8_4dc8, mask: 0xffff_ff00))
+        let en7 = try XCTUnwrap(LocalIPv4Network(interface: "en7", address: 0x6440_0000, mask: 0xffff_fffe))
+        let configuration = RoutingConfiguration(mainConfigurationJSON: mainConfiguration, defaultRoute: .block)
+        let live = try SingBoxConfigurationGenerator.liveConfiguration(for: configuration, localNetworks: [en7, en6, en0])
+        let policy = try XCTUnwrap(JSONSerialization.jsonObject(with: live.policy) as? [String: Any])
+        XCTAssertNil(policy["lan_capture_routes"])
+        XCTAssertEqual(policy["prompt_local_children"] as? Bool, true)
+        let root = try XCTUnwrap(JSONSerialization.jsonObject(with: live.base) as? [String: Any])
+        let inbounds = try XCTUnwrap(root["inbounds"] as? [[String: Any]])
+        let tun = try XCTUnwrap(inbounds.first { $0["tag"] as? String == SingBoxConfigurationGenerator.managedInboundTag })
+        XCTAssertNil(tun["route_address"])
+        XCTAssertEqual(tun["route_exclude_address"] as? [String], ["255.255.255.255/32"])
+        let interfaces = try XCTUnwrap(policy["local_networks"] as? [[String: String]])
+        XCTAssertEqual(interfaces, [
+            ["prefix": en7.cidr, "outbound": en7.outboundTag],
+            ["prefix": en0.cidr, "outbound": en0.outboundTag],
+            ["prefix": en6.cidr, "outbound": en6.outboundTag],
+        ])
+    }
+
     func testLocalNetworkUsesDynamicDirectBeforeReject() throws {
         let en0 = try XCTUnwrap(LocalIPv4Network(
             interface: "en0", address: 0xc0a8_0b64, mask: 0xffff_ff00
