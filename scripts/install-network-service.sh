@@ -9,15 +9,15 @@ fi
 SCRIPT_DIR="${0:A:h}"
 SERVICE_SOURCE="$SCRIPT_DIR/service"
 REQUESTED_VERSION=""
-PATCH_REVISION=25
+PATCH_REVISION=28
 USE_BUNDLED_PATCH=true
 if [[ $# -eq 1 && "$1" == "--use-current" ]]; then
     USE_BUNDLED_PATCH=false
-elif [[ $# -eq 2 && "$1" == "--patch" && "$2" =~ '^(7|8|9|1[0-9]|2[0-5])$' ]]; then
+elif [[ $# -eq 2 && "$1" == "--patch" && "$2" =~ '^(7|8|9|1[0-9]|2[0-8])$' ]]; then
     PATCH_REVISION="$2"
 elif [[ $# -gt 0 ]]; then
     if [[ $# -ne 2 || "$1" != "--version" || ! "$2" =~ '^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$' ]]; then
-        echo "Usage: sudo $0 [--patch 7..25 | --version X.Y.Z]"
+        echo "Usage: sudo $0 [--patch 7..28 | --version X.Y.Z]"
         exit 1
     fi
     REQUESTED_VERSION="$2"

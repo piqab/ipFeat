@@ -792,6 +792,7 @@ final class RoutingStore: ObservableObject {
 
     func removeApplication(_ application: RoutedApplication) {
         guard application.bundleIdentifier != Self.selfBundleIdentifier else { return }
+        removeLocalNetworkPermissions(parentIDs: [application.id], paths: [application.executablePath])
         configuration.applications.removeAll { $0.id == application.id }
         configuration.childCommandChoices.removeAll { $0.applicationID == application.id }
         configuration.redirects.removeAll { $0.applicationID == application.id }
@@ -811,8 +812,34 @@ final class RoutingStore: ObservableObject {
     }
 
     func removeChildCommandChoice(_ choice: ChildCommandChoice) {
+        configuration.localNetworkPermissions.removeAll {
+            $0.matches(parentID: choice.applicationID, executablePath: choice.executablePath)
+        }
         configuration.childCommandChoices.removeAll { $0.id == choice.id }
         persistAndRegenerate()
+    }
+
+    func setLocalNetworkAccess(_ enabled: Bool, executablePath: String, parentID: UUID? = nil) throws {
+        guard executablePath.hasPrefix("/"), !executablePath.contains("\n") else {
+            throw RoutingConfigurationError.invalidMainConfiguration("Некорректный путь процесса")
+        }
+        let permission = LocalNetworkPermission(parentID: parentID, executablePath: executablePath)
+        let previous = configuration.localNetworkPermissions
+        configuration.localNetworkPermissions.removeAll { $0 == permission }
+        if enabled { configuration.localNetworkPermissions.append(permission) }
+        guard configuration.localNetworkPermissions != previous else { return }
+        guard regenerateConfiguration() else {
+            configuration.localNetworkPermissions = previous
+            throw RoutingConfigurationError.invalidMainConfiguration(validationMessage)
+        }
+        persist()
+    }
+
+    private func removeLocalNetworkPermissions(parentIDs: Set<UUID>, paths: [String]) {
+        let standalone = Set(paths.map { LocalNetworkPermission(executablePath: $0) })
+        configuration.localNetworkPermissions.removeAll {
+            $0.parentID.map(parentIDs.contains) ?? standalone.contains($0)
+        }
     }
 
     static func updateExistingPromptProcess(in configuration: inout RoutingConfiguration,
@@ -902,6 +929,8 @@ final class RoutingStore: ObservableObject {
                              remove: Bool = false) {
         guard !ids.isEmpty else { return }
         if remove {
+            removeLocalNetworkPermissions(parentIDs: ids,
+                                          paths: configuration.savedProcessRoutes.filter { ids.contains($0.id) }.map(\.executablePath))
             configuration.savedProcessRoutes.removeAll { ids.contains($0.id) }
             configuration.childCommandChoices.removeAll { ids.contains($0.applicationID) }
         } else {
@@ -957,6 +986,9 @@ final class RoutingStore: ObservableObject {
         }.map(\.id))
         let removableApps = applicationIDs.subtracting(protectedIDs)
         if remove {
+            let paths = configuration.applications.filter { removableApps.contains($0.id) }.map(\.executablePath)
+                + configuration.savedProcessRoutes.filter { processRouteIDs.contains($0.id) }.map(\.executablePath)
+            removeLocalNetworkPermissions(parentIDs: removableApps.union(processRouteIDs), paths: paths)
             configuration.applications.removeAll { removableApps.contains($0.id) }
             configuration.childCommandChoices.removeAll { removableApps.contains($0.applicationID) }
             configuration.redirects.removeAll { $0.applicationID.map(removableApps.contains) == true }

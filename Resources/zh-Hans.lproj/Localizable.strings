@@ -531,3 +531,7 @@
 "Enter an exact IPv4 address." = "请输入确切的 IPv4 地址。";
 "This IPv4 address already has a route." = "此 IPv4 地址已有路由。";
 "Group not found" = "找不到分组";
+
+"%@ opened a local connection to %@. Saving adds this command to the shared list." = "%@ 打开了到 %@ 的本地连接。保存后，此命令将加入共享列表。";
+
+"%@ opened a local connection to %@. Saving local access keeps the Internet route." = "%@ 打开了到 %@ 的本地连接。保存本地访问权限会保留原有的互联网路由。";

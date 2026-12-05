@@ -100,21 +100,19 @@ struct LocalIPv4Network: Hashable, Sendable {
     init?(interface: String, address: UInt32, mask: UInt32) {
         let prefix = mask.nonzeroBitCount
         guard (1...32).contains(prefix), mask == UInt32.max << (32 - prefix),
-              address & 0xff00_0000 != 0x7f00_0000,
-              address != 0 else { return nil }
+              address & 0xff00_0000 != 0x7f00_0000 else { return nil }
+        let network = address & mask
+        let last = network | ~mask
+        guard network >= 0x0100_0000, last < 0xe000_0000,
+              last < 0x7f00_0000 || network >= 0x8000_0000 else { return nil }
         self.interface = interface
-        networkAddress = address & mask
+        networkAddress = network
         prefixLength = prefix
-        let allowed = (prefix >= 8 && networkAddress & 0xff00_0000 == 0x0a00_0000)
-            || (prefix >= 12 && networkAddress & 0xfff0_0000 == 0xac10_0000)
-            || (prefix >= 16 && networkAddress & 0xffff_0000 == 0xc0a8_0000)
-            || (prefix >= 16 && networkAddress & 0xffff_0000 == 0xa9fe_0000)
-        guard allowed else { return nil }
     }
 
     var cidr: String {
-        let address = (0...3).reversed().map { String((networkAddress >> ($0 * 8)) & 0xff) }.joined(separator: ".")
-        return "\(address)/\(prefixLength)"
+        let octets = (0...3).reversed().map { String((networkAddress >> ($0 * 8)) & 0xff) }
+        return "\(octets.joined(separator: "."))/\(prefixLength)"
     }
 
     var outboundTag: String {

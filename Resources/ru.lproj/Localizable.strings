@@ -298,3 +298,7 @@
 "Enter an exact IPv4 address." = "Введите точный IPv4-адрес.";
 "This IPv4 address already has a route." = "Для этого IPv4-адреса уже есть маршрут.";
 "Group not found" = "Группа не найдена";
+
+"%@ opened a local connection to %@. Saving adds this command to the shared list." = "%@ открыл локальное соединение с %@. Сохранённый маршрут будет действовать для этой команды в общем списке.";
+
+"%@ opened a local connection to %@. Saving local access keeps the Internet route." = "%@ открыл локальное соединение с %@. Сохранение локального доступа оставит маршрут интернета прежним.";

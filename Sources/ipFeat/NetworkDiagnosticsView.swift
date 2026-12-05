@@ -210,6 +210,7 @@ struct NetworkDiagnosticsView: View {
 
     var body: some View {
         let rows = visible
+        let selectedRows = rows.filter { selected.contains($0.id) }
         VStack(alignment: .leading, spacing: 10) {
             status
             HStack {
@@ -238,11 +239,11 @@ struct NetworkDiagnosticsView: View {
                 }
                 Spacer()
                 Button("История соединения") {
-                    detail = rows.first { selected.contains($0.id) }
-                }.disabled(selected.isEmpty)
+                    detail = selectedRows.first
+                }.disabled(selectedRows.isEmpty)
                 Button("Копировать выделенное") {
-                    copy(rows.filter { selected.contains($0.id) }.map(\.text))
-                }.disabled(!rows.contains { selected.contains($0.id) })
+                    copy(selectedRows.map(\.text))
+                }.disabled(selectedRows.isEmpty)
                 Button("Копировать все строки") {
                     copy(rows.map(\.text))
                 }
@@ -263,11 +264,19 @@ struct NetworkDiagnosticsView: View {
                             .lineLimit(2)
                             .tag(entry.id)
                             .help(entry.text)
-                            .contextMenu {
-                                Button("История соединения") { detail = entry }
-                                Button("Копировать строку") { copy([entry.text]) }
-                            }
                     }
+                }
+                .contextMenu(forSelectionType: UInt64.self) { ids in
+                    let menuRows = rows.filter { ids.contains($0.id) }
+                    if let first = menuRows.first {
+                        Button("История соединения") { detail = first }
+                        Button("Копировать выделенное") { copy(menuRows.map(\.text)) }
+                    }
+                }
+                .onCopyCommand {
+                    guard !selectedRows.isEmpty else { return [] }
+                    let text = selectedRows.map(\.text).joined(separator: "\n")
+                    return [NSItemProvider(object: text as NSString)]
                 }
                 .onChange(of: rows.last?.id) { id in
                     if !paused, search.isEmpty, selected.isEmpty, let id {
