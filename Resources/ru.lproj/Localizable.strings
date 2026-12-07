@@ -34,7 +34,6 @@
 "Add model" = "Добавить модель";
 "Add several cloud or local models and select the one used by the ? button in a route prompt. AI only explains the process; you choose the route." = "Добавьте облачные или локальные модели и выберите модель для кнопки «?» в запросе маршрута. ИИ объясняет назначение процесса; маршрут выбираете вы.";
 "Ask AI what this process may be" = "Спросите, что это за процесс";
-"Ask for a route for unlisted processes" = "Запросить маршрут для незарегистрированных процессов";
 "Block public internet" = "Блокировать публичный интернет";
 "Category" = "Категория";
 "DeepSeek · Anthropic-compatible" = "DeepSeek · совместимо с Anthropic";
@@ -302,3 +301,17 @@
 "%@ opened a local connection to %@. Saving adds this command to the shared list." = "%@ открыл локальное соединение с %@. Сохранённый маршрут будет действовать для этой команды в общем списке.";
 
 "%@ opened a local connection to %@. Saving local access keeps the Internet route." = "%@ открыл локальное соединение с %@. Сохранение локального доступа оставит маршрут интернета прежним.";
+
+"Routing priorities" = "Приоритеты маршрутизации";
+"Rules are checked from top to bottom. Drag rows by the handle to change their priority." = "Правила проверяются сверху вниз. Чтобы изменить приоритет, перетащите строку за маркер.";
+"Local redirects" = "Перенаправления для приложений";
+"Reset order" = "Сбросить порядок";
+"Apply" = "Применить";
+"Fixed priority" = "Закреплённый приоритет";
+"Move up" = "Переместить выше";
+"Move down" = "Переместить ниже";
+"Personal IP profiles" = "Личные профили IP";
+"Child commands and saved processes" = "Дочерние команды и сохранённые процессы";
+"Personal application profiles" = "Личные профили приложений";
+"IP group profiles" = "Профили групп IP";
+"Application group profiles" = "Профили групп приложений";

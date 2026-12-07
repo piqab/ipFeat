@@ -5,8 +5,8 @@ if [[ $EUID -ne 0 || ( $# -eq 0 ) ]]; then
     echo "Usage: sudo $0 --install [PATCH_REVISION] | --remove"
     exit 1
 fi
-PATCH_REVISION="${2:-28}"
-if [[ ( "$1" == "--install" && $# -le 2 && "$PATCH_REVISION" =~ '^(7|8|9|1[0-9]|2[0-8])$' ) ||
+PATCH_REVISION="${2:-29}"
+if [[ ( "$1" == "--install" && $# -le 2 && "$PATCH_REVISION" =~ '^([7-9]|[12][0-9])$' ) ||
       ( "$1" == "--remove" && $# -eq 1 ) ]]; then
     :
 else

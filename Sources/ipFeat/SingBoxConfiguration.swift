@@ -104,6 +104,7 @@ enum SingBoxConfigurationGenerator {
         }
         let policy = try JSONSerialization.data(withJSONObject: ["rules": live.liveRules,
                                                                  "priority_block_count": live.priorityBlockCount,
+                                                                 "pre_prompt_rule_count": live.prePromptRuleCount,
                                                                  "prompts": prompts,
                                                                  "child_scope_parents": parents,
                                                                  "shared_child_paths": Array(Set(sharedPaths)).sorted(),
@@ -134,7 +135,7 @@ enum SingBoxConfigurationGenerator {
     private static func build(
         for configuration: RoutingConfiguration,
         localNetworks: [LocalIPv4Network], ancestorMatching: Bool
-    ) throws -> (data: Data, liveRules: [[String: Any]], priorityBlockCount: Int,
+    ) throws -> (data: Data, liveRules: [[String: Any]], priorityBlockCount: Int, prePromptRuleCount: Int,
                  sharedProcessRules: [Int], childRuleParents: [String: String]) {
         var root = try parseRoot(configuration.mainConfigurationJSON)
         if configuration.detailedNetworkLog {
@@ -293,24 +294,34 @@ enum SingBoxConfigurationGenerator {
         let priorityBlockCount = liveRules.count
         liveRules.append(["ip_version": 6, "action": "reject"])
         liveRules.append(contentsOf: updaterRule)
-        liveRules.append(contentsOf: ipRules.personal)
         liveRules.append(contentsOf: ancestorMatching ? redirects.map(withAncestorMatching) : redirects)
-        appendChild(childRules.routes)
-        appendShared(savedProcessRules.routes)
-        appendShared(commandRules)
-        liveRules.append(contentsOf: ancestorMatching ? personalApps.routes.map(withAncestorMatching) : personalApps.routes)
-        liveRules.append(contentsOf: ipRules.group)
-        liveRules.append(contentsOf: ancestorMatching ? groupApps.routes.map(withAncestorMatching) : groupApps.routes)
+        if !domainRules.isEmpty {
+            liveRules.append(["ip_cidr": privateIPv4, "invert": true, "action": "sniff"])
+            liveRules.append(contentsOf: domainRules)
+        }
+        let prePromptRuleCount = liveRules.count
+        for layer in RoutingPriorityLayer.normalized(configuration.routingPriorityOrder) {
+            switch layer {
+            case .personalIP:
+                liveRules.append(contentsOf: ipRules.personal)
+            case .commands:
+                appendChild(childRules.routes)
+                appendShared(savedProcessRules.routes)
+                appendShared(commandRules)
+            case .personalApplication:
+                liveRules.append(contentsOf: ancestorMatching ? personalApps.routes.map(withAncestorMatching) : personalApps.routes)
+            case .ipGroup:
+                liveRules.append(contentsOf: ipRules.group)
+            case .applicationGroup:
+                liveRules.append(contentsOf: ancestorMatching ? groupApps.routes.map(withAncestorMatching) : groupApps.routes)
+            }
+        }
         liveRules.append(externalDNSRule)
         if !domainRules.isEmpty {
-            liveRules.append(contentsOf: [
-                ["action": "sniff"],
-                ["type": "logical", "mode": "and",
-                 "rules": [["protocol": "dns"], ["ip_cidr": privateIPv4, "invert": true]],
-                 "action": "hijack-dns"]
-            ])
+            liveRules.append(["type": "logical", "mode": "and",
+                              "rules": [["protocol": "dns"], ["ip_cidr": privateIPv4, "invert": true]],
+                              "action": "hijack-dns"])
         }
-        liveRules.append(contentsOf: domainRules)
         liveRules.append(contentsOf: webKitRules)
         if directLocalByDefault {
             liveRules.append(["inbound": [managedInboundTag], "ip_cidr": privateIPv4,
@@ -328,7 +339,7 @@ enum SingBoxConfigurationGenerator {
             withJSONObject: root,
             options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         )
-        return (data, liveRules, priorityBlockCount, sharedProcessIndexes, childRuleParents)
+        return (data, liveRules, priorityBlockCount, prePromptRuleCount, sharedProcessIndexes, childRuleParents)
     }
 
     private static func orderedLocalNetworks(_ networks: [LocalIPv4Network]) -> [LocalIPv4Network] {

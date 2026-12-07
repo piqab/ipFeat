@@ -201,6 +201,69 @@ final class SingBoxConfigurationTests: XCTestCase {
         XCTAssertLessThan(groupIP, groupApp)
     }
 
+    func testReorderedPriorityChangesLiveRulesWithoutChangingBaseOrBlocks() throws {
+        let personal = RoutingProfile(name: "Personal", outboundTag: "proxy-us")
+        let groupProfile = RoutingProfile(name: "Group", outboundTag: "proxy-de")
+        let group = RoutingGroup(name: "Shared", profileID: groupProfile.id)
+        var browser = application(name: "Browser", profileID: personal.id)
+        browser.askChildCommands = true
+        var configuration = RoutingConfiguration(
+            profiles: [personal, groupProfile, .block], groups: [group],
+            applications: [browser, application(name: "Mail", groupID: group.id, profileID: nil)],
+            mainConfigurationJSON: mainConfiguration
+        )
+        configuration.domainRules = [DomainRouteRule(pattern: "example.com", outboundTag: "proxy-us")]
+        configuration.savedIPRoutes = [
+            SavedIPRoute(address: "192.0.2.1", profileID: RoutingProfile.block.id),
+            SavedIPRoute(address: "192.0.2.2", profileID: personal.id),
+            SavedIPRoute(address: "192.0.2.3", groupID: group.id)
+        ]
+        configuration.childCommandChoices = [
+            ChildCommandChoice(applicationID: browser.id, executablePath: "/usr/bin/ssh", route: .outbound("proxy-us"))
+        ]
+        configuration.savedProcessRoutes = [SavedProcessRoute(executablePath: "/usr/bin/curl", route: .outbound("proxy-us"))]
+        let before = try SingBoxConfigurationGenerator.liveConfiguration(for: configuration)
+        configuration.routingPriorityOrder.reverse()
+        let after = try SingBoxConfigurationGenerator.liveConfiguration(for: configuration)
+        XCTAssertEqual(before.base, after.base)
+        let document = try XCTUnwrap(JSONSerialization.jsonObject(with: after.policy) as? [String: Any])
+        let rules = try XCTUnwrap(document["rules"] as? [[String: Any]])
+        let prePrompt = try XCTUnwrap(document["pre_prompt_rule_count"] as? Int)
+        XCTAssertEqual(document["priority_block_count"] as? Int, 1)
+        XCTAssertEqual(rules[0]["ip_cidr"] as? [String], ["192.0.2.1/32"])
+        XCTAssertLessThan(
+            try XCTUnwrap(rules.firstIndex { ($0["rules"] as? [[String: Any]])?.first?["domain"] as? [String] == ["example.com"] }),
+            prePrompt
+        )
+        let groupApp = try XCTUnwrap(rules.firstIndex { $0["type"] as? String == "logical" && $0["outbound"] as? String == "proxy-de" })
+        let groupIP = try XCTUnwrap(rules.firstIndex { ($0["ip_cidr"] as? [String]) == ["192.0.2.3/32"] })
+        let personalIP = try XCTUnwrap(rules.firstIndex { ($0["ip_cidr"] as? [String]) == ["192.0.2.2/32"] })
+        let childRules = try XCTUnwrap(document["child_rule_parents"] as? [String: String])
+        let childIndex = try XCTUnwrap(childRules.keys.first.flatMap(Int.init))
+        let sharedRules = try XCTUnwrap(document["shared_process_rules"] as? [Int])
+        XCTAssertEqual(childRules[String(childIndex)], browser.id.uuidString)
+        XCTAssertTrue(sharedRules.contains { ($0 >= childIndex) && $0 < personalIP
+            && (rules[$0]["process_path"] as? [String])?.contains("/usr/bin/curl") == true })
+        XCTAssertGreaterThanOrEqual(groupApp, prePrompt)
+        XCTAssertLessThan(groupApp, groupIP)
+        XCTAssertLessThan(groupIP, childIndex)
+        XCTAssertLessThan(childIndex, personalIP)
+    }
+
+    func testRoutingPriorityOrderSurvivesBackupAndLoadsOlderSettings() throws {
+        let decoder = JSONDecoder()
+        let old = try decoder.decode(RoutingConfiguration.self, from: Data("{}".utf8))
+        XCTAssertEqual(old.routingPriorityOrder, RoutingPriorityLayer.allCases)
+        let restored = try decoder.decode(RoutingConfiguration.self, from: Data(
+            #"{"routingPriorityOrder":["ipGroup","ipGroup","unknownLayer","personalIP"]}"#.utf8
+        ))
+        XCTAssertEqual(restored.routingPriorityOrder, [.ipGroup, .personalIP, .commands, .personalApplication, .applicationGroup])
+        let backup = ConfigurationBackup(routing: restored, launchAtLogin: false, configurationHistory: [])
+        let exported = try JSONEncoder().encode(backup)
+        XCTAssertEqual(try decoder.decode(ConfigurationBackup.self, from: exported).routing.routingPriorityOrder,
+                       restored.routingPriorityOrder)
+    }
+
     func testLivePolicyChangesWithoutChangingBaseConfiguration() throws {
         let profile = RoutingProfile(name: "Proxy", outboundTag: "proxy-de")
         var app = application(name: "iTerm", profileID: profile.id)

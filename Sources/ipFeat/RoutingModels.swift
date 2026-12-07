@@ -291,6 +291,21 @@ struct LocalNetworkPermission: Codable, Equatable, Hashable, Identifiable, Senda
     }
 }
 
+enum RoutingPriorityLayer: String, Codable, CaseIterable, Identifiable, Sendable {
+    case personalIP
+    case commands
+    case personalApplication
+    case ipGroup
+    case applicationGroup
+
+    var id: Self { self }
+
+    static func normalized(_ order: [Self]) -> [Self] {
+        var seen: Set<Self> = []
+        return (order + allCases).filter { seen.insert($0).inserted }
+    }
+}
+
 struct RoutingConfiguration: Codable, Equatable, Sendable {
     static let savedProcessGroupID = UUID(uuidString: "8BB858BB-93AB-4D83-B325-26D45EF0B004")!
 
@@ -321,6 +336,7 @@ struct RoutingConfiguration: Codable, Equatable, Sendable {
     var selfProxySeeded = false
     var redirects: [ApplicationRedirect] = []
     var domainRules: [DomainRouteRule] = []
+    var routingPriorityOrder = RoutingPriorityLayer.allCases
     var clientConnections: [ClientConnection] = []
     var usesManagedServerConfiguration = true
 
@@ -379,7 +395,7 @@ struct RoutingConfiguration: Codable, Equatable, Sendable {
         case askUnknownProcesses, promptLocalIPv4Connections, controlUnattributedConnections
         case promptEveryConnection, interceptionPromptConfigured, dynamicLocalRouting, detailedNetworkLog
         case globalStartupKillSwitch, mainConfigurationJSON, defaultRoute, webKitProfileID, webKitProxyEnabled
-        case selfProxySeeded, redirects, domainRules, clientConnections, usesManagedServerConfiguration
+        case selfProxySeeded, redirects, domainRules, routingPriorityOrder, clientConnections, usesManagedServerConfiguration
     }
 
     init(
@@ -456,6 +472,8 @@ struct RoutingConfiguration: Codable, Equatable, Sendable {
         selfProxySeeded = try values.decodeIfPresent(Bool.self, forKey: .selfProxySeeded) ?? false
         redirects = try values.decodeIfPresent([ApplicationRedirect].self, forKey: .redirects) ?? []
         domainRules = try values.decodeIfPresent([DomainRouteRule].self, forKey: .domainRules) ?? []
+        let savedPriorityOrder = try values.decodeIfPresent([String].self, forKey: .routingPriorityOrder) ?? []
+        routingPriorityOrder = RoutingPriorityLayer.normalized(savedPriorityOrder.compactMap(RoutingPriorityLayer.init(rawValue:)))
         clientConnections = try values.decodeIfPresent([ClientConnection].self, forKey: .clientConnections) ?? []
         usesManagedServerConfiguration = try values.decodeIfPresent(Bool.self, forKey: .usesManagedServerConfiguration) ?? false
     }

@@ -14,7 +14,7 @@ final class DomainRouteRuleTests: XCTestCase {
         XCTAssertThrowsError(try DomainRouteRule(pattern: "https://example.com/page", outboundTag: "direct").matchFields())
     }
 
-    func testGlobalRulesStayLiveAfterApplicationProfiles() throws {
+    func testLiveDomainRulesFollowRedirectsAndPrecedeIPAndApplicationProfiles() throws {
         var configuration = RoutingConfiguration(mainConfigurationJSON: main)
         let proxyProfile = RoutingProfile(name: "Proxy", outboundTag: "proxy")
         let blockedProfile = RoutingProfile.block
@@ -33,6 +33,14 @@ final class DomainRouteRuleTests: XCTestCase {
             DomainRouteRule(pattern: "*.com", outboundTag: "direct"),
             DomainRouteRule(pattern: "*.blabla.eu", outboundTag: "proxy")
         ]
+        configuration.redirects = [
+            ApplicationRedirect(id: UUID(), applicationID: configuration.applications[0].id,
+                                sourceDomain: "example.com", sourcePort: 443,
+                                targetAddress: "192.168.1.20", targetPort: 8443, enabled: true)
+        ]
+        configuration.savedIPRoutes = [
+            SavedIPRoute(address: "203.0.113.15", profileID: proxyProfile.id)
+        ]
         let live = try SingBoxConfigurationGenerator.liveConfiguration(for: configuration)
         let policy = try XCTUnwrap(JSONSerialization.jsonObject(with: live.policy) as? [String: Any])
         let rules = try XCTUnwrap(policy["rules"] as? [[String: Any]])
@@ -44,7 +52,6 @@ final class DomainRouteRuleTests: XCTestCase {
             if (rule["domain_suffix"] as? [String])?.contains(suffix) == true { return true }
             return (rule["rules"] as? [[String: Any]] ?? []).contains { hasDomainSuffix(suffix, rule: $0) }
         }
-        XCTAssertTrue(rules.contains { $0["action"] as? String == "sniff" })
         XCTAssertTrue(rules.contains { hasDomainSuffix(".com", rule: $0)
             && $0["outbound"] as? String == "direct" })
         let domainIndex = try XCTUnwrap(rules.firstIndex { hasDomainSuffix(".com", rule: $0) })
@@ -56,8 +63,19 @@ final class DomainRouteRuleTests: XCTestCase {
             && hasProcessCondition($0) })
         let appIndex = try XCTUnwrap(rules.firstIndex { hasProcessCondition($0)
             && $0["outbound"] as? String == "proxy" })
-        XCTAssertLessThan(blockIndex, appIndex)
-        XCTAssertLessThan(appIndex, domainIndex)
+        let redirectIndex = try XCTUnwrap(rules.firstIndex { $0["override_address"] as? String == "192.168.1.20" })
+        let sniffIndex = try XCTUnwrap(rules.firstIndex { $0["action"] as? String == "sniff"
+            && $0["invert"] as? Bool == true })
+        let personalIPIndex = try XCTUnwrap(rules.firstIndex {
+            $0["ip_cidr"] as? [String] == ["203.0.113.15/32"]
+        })
+        let prePromptCount = try XCTUnwrap(policy["pre_prompt_rule_count"] as? Int)
+        XCTAssertLessThan(blockIndex, redirectIndex)
+        XCTAssertLessThan(redirectIndex, sniffIndex)
+        XCTAssertLessThan(sniffIndex, domainIndex)
+        XCTAssertLessThan(domainIndex, prePromptCount)
+        XCTAssertEqual(prePromptCount, personalIPIndex)
+        XCTAssertLessThan(personalIPIndex, appIndex)
         XCTAssertEqual(policy["prompt_bypass_domain_suffixes"] as? [String], [".com", ".blabla.eu"])
         let base = try XCTUnwrap(JSONSerialization.jsonObject(with: live.base) as? [String: Any])
         let baseRules = (base["route"] as? [String: Any])?["rules"] as? [[String: Any]] ?? []
