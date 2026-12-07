@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import ipFeatSystem
 
 private struct EnginePolicy: Decodable {
     var autoInstall = false
@@ -53,7 +54,6 @@ private enum Updater {
     static let statusURL = base.appendingPathComponent("engine-status.json")
     static let historyURL = base.appendingPathComponent("engine-history.json")
     static let configSnapshotURL = base.appendingPathComponent("engine-active-config.json")
-    static let tunnelStateURL = base.appendingPathComponent("tun-interface")
     static let githubAPI = URL(string: "https://api.github.com/repos/SagerNet/sing-box/releases?per_page=100")!
 
     static func run() async throws {
@@ -140,7 +140,7 @@ private enum Updater {
     private static func makeSession(config: URL) -> URLSession {
         let settings = URLSessionConfiguration.ephemeral
         settings.waitsForConnectivity = false
-        if managedTunnelInterface() != nil,
+        if ManagedTunnel.interfaceName() != nil,
            let data = try? Data(contentsOf: config),
            let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
            let inbounds = root["inbounds"] as? [[String: Any]] {
@@ -424,20 +424,10 @@ private enum Updater {
         return Set(output.split(separator: "\n").map(String.init))
     }
 
-    private static func managedTunnelInterface() -> String? {
-        guard let name = try? String(contentsOf: tunnelStateURL, encoding: .utf8)
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-              name.range(of: #"^utun[0-9]+$"#, options: .regularExpression) != nil,
-              let details = try? execute("/sbin/ifconfig", [name]),
-              details.range(of: #"(?m)^\s*inet 172\.19\.0\.1\s"#,
-                               options: .regularExpression) != nil else { return nil }
-        return name
-    }
-
     private static func waitForEngine(after oldPIDs: Set<String>) async -> Bool {
         for _ in 0..<30 {
             let newPIDs = singBoxPIDs().subtracting(oldPIDs)
-            if !newPIDs.isEmpty && managedTunnelInterface() != nil {
+            if !newPIDs.isEmpty && ManagedTunnel.interfaceName() != nil {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
                 if !singBoxPIDs().intersection(newPIDs).isEmpty { return true }
             }

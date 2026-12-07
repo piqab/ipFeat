@@ -1,4 +1,5 @@
 import Foundation
+import ipFeatSystem
 
 struct NetworkServiceSnapshot: Sendable {
     var networkInstalled = false
@@ -95,7 +96,7 @@ final class NetworkServiceManager: ObservableObject {
         result.networkLoaded = network.success
         result.supervisorPID = launchdPID(network.output)
         result.updaterLoaded = run("/bin/launchctl", ["print", "system/com.ipfeat.updater"]).success
-        result.tunnelInterface = managedTunnelInterface()
+        result.tunnelInterface = ManagedTunnel.interfaceName()
         result.tunnelReady = result.tunnelInterface != nil
 
         if let supervisorPID = result.supervisorPID, let managedBinaryPath {
@@ -139,18 +140,6 @@ final class NetworkServiceManager: ObservableObject {
             .split(maxSplits: 1, whereSeparator: \.isWhitespace)
         guard words.count == 2, let parent = Int(words[0]) else { return nil }
         return (parent, String(words[1]))
-    }
-
-    private nonisolated static func managedTunnelInterface() -> String? {
-        let statePath = "/Library/Application Support/ipFeat/tun-interface"
-        guard let name = try? String(contentsOfFile: statePath, encoding: .utf8)
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-              name.range(of: #"^utun[0-9]+$"#, options: .regularExpression) != nil else { return nil }
-        let details = run("/sbin/ifconfig", [name])
-        guard details.success,
-              details.output.range(of: #"(?m)^\s*inet 172\.19\.0\.1\s"#,
-                                   options: .regularExpression) != nil else { return nil }
-        return name
     }
 
     nonisolated static func isManagedEngineCommand(_ command: String, expectedPath: String) -> Bool {

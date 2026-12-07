@@ -12,7 +12,7 @@ struct SettingsView: View {
 
     var body: some View {
         TabView(selection: $selectedTab) {
-            RoutingSettingsView(store: routingStore, section: .programs)
+            RoutingSettingsView(store: routingStore, section: .programs, openProfiles: { selectedTab = 1 })
                 .tabItem { Label("Программы", systemImage: "point.3.connected.trianglepath.dotted") }
                 .tag(0)
             RoutingSettingsView(store: routingStore, section: .profiles)

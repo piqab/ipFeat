@@ -156,6 +156,7 @@
 "Local IPv4 connections use a direct route without a prompt. “Show for every connection” applies to public destinations; sing-box and ipFeat service traffic is excluded." = "本地 IPv4 连接直接路由，不显示提示。‘每个连接都提示’仅适用于公网目标；sing-box 和 ipFeat 的服务流量除外。";
 "Настройки применяются сразу без перезапуска службы. Локальные IPv4-соединения идут напрямую без запроса; режим каждого соединения действует для внешних адресов." = "设置会立即生效，无需重启服务。本地 IPv4 连接直接路由，不显示提示；逐连接提示仅适用于公网目标。";
 "Контролировать соединения без определённого процесса" = "控制无法识别进程的连接";
+"Запрашивать маршрут для незарегистрированных процессов" = "为未列出的进程询问路由";
 "Динамический маршрут локальной сети" = "动态本地网络路由";
 "Настройки применяются сразу к новым соединениям без перезапуска службы. Для неопределённого процесса выбранный в окне маршрут действует только на текущее соединение." = "设置会立即应用于新连接，无需重启服务。对于无法识别的进程，提示窗口中选择的路由仅用于当前连接。";
 "Patch 1.14.4-12 adds optional local and unidentified-process prompts." = "补丁 1.14.4-12 增加可选的本地连接和未识别进程询问。";
@@ -197,7 +198,6 @@
 "Add model" = "添加模型";
 "Add several cloud or local models and select the one used by the ? button in a route prompt. AI only explains the process; you choose the route." = "可添加多个云端或本地模型，并选择路由询问窗口中“?”按钮使用的模型。AI 只解释进程用途；路由由您选择。";
 "Ask AI what this process may be" = "询问 AI 此进程的用途";
-"Ask for a route for unlisted processes" = "询问未列出进程的路径";
 "Block public internet" = "阻止公网访问";
 "Category" = "类别";
 "DNS A-запись домена должна вести на публичный IPv4 VPS. Откройте на VPS порты 80 и 443 для получения сертификата ACME; для Hysteria2 откройте также выбранный UDP-порт." = "域名的 DNS A 记录必须指向 VPS 的公网 IPv4。为获取 ACME 证书，请在 VPS 上开放 80 和 443 端口；使用 Hysteria2 时，还需开放所选 UDP 端口。";
@@ -535,3 +535,17 @@
 "%@ opened a local connection to %@. Saving adds this command to the shared list." = "%@ 打开了到 %@ 的本地连接。保存后，此命令将加入共享列表。";
 
 "%@ opened a local connection to %@. Saving local access keeps the Internet route." = "%@ 打开了到 %@ 的本地连接。保存本地访问权限会保留原有的互联网路由。";
+
+"Routing priorities" = "路由优先级";
+"Rules are checked from top to bottom. Drag rows by the handle to change their priority." = "规则按从上到下的顺序检查。拖动行的手柄以更改优先级。";
+"Local redirects" = "应用重定向";
+"Reset order" = "重置顺序";
+"Apply" = "应用";
+"Fixed priority" = "固定优先级";
+"Move up" = "上移";
+"Move down" = "下移";
+"Personal IP profiles" = "IP 专用配置";
+"Child commands and saved processes" = "子命令和已保存的进程";
+"Personal application profiles" = "应用专用配置";
+"IP group profiles" = "IP 分组配置";
+"Application group profiles" = "应用分组配置";

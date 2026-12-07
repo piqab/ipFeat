@@ -152,6 +152,21 @@ final class RoutingStore: ObservableObject {
         persistAndRegenerate()
     }
 
+    func applyRoutingPriorityOrder(_ order: [RoutingPriorityLayer]) throws {
+        let normalized = RoutingPriorityLayer.normalized(order)
+        guard configuration.routingPriorityOrder != normalized else { return }
+        var candidate = configuration
+        candidate.routingPriorityOrder = normalized
+        do {
+            try writeRoutingConfiguration(candidate)
+        } catch {
+            regenerateConfiguration()
+            throw error
+        }
+        configuration = candidate
+        persist()
+    }
+
     var selectedWebKitProfileID: UUID? {
         configuration.webKitProfileID ?? (configuration.webKitProxyEnabled
             ? configuration.profiles.first(where: { $0.kind == .outbound && $0.outboundTag == "proxy" })?.id : nil)
@@ -1229,18 +1244,7 @@ final class RoutingStore: ObservableObject {
     @discardableResult
     func regenerateConfiguration() -> Bool {
         do {
-            let data = try SingBoxConfigurationGenerator.data(for: configuration, localNetworks: connectedIPv4Networks)
-            let live = try SingBoxConfigurationGenerator.liveConfiguration(for: configuration,
-                                                                            localNetworks: connectedIPv4Networks)
-            if singBoxBinaryPath() != nil { try validateWithSingBox(data) }
-            if isPatchedSingBox { try validateWithSingBox(live.base, policy: live.policy) }
-            let directory = try applicationSupportDirectory()
-            try writeIfChanged(live.policy, to: directory.appendingPathComponent("sing-box-policy.json"))
-            try writeIfChanged(live.base, to: directory.appendingPathComponent("sing-box-base.json"))
-            try writeGeneratedConfiguration(data)
-            validationMessage = singBoxBinaryPath() == nil
-                ? "Конфигурация создана · установите sing-box для проверки"
-                : "Конфигурация готова · \(configuration.applications.filter(\.enabled).count) программ"
+            try writeRoutingConfiguration(configuration)
             return true
         } catch {
             // Keep the last known-good sing-box.json in place. The privileged
@@ -1248,6 +1252,21 @@ final class RoutingStore: ObservableObject {
             validationMessage = "Не применено: \(error.localizedDescription)"
             return false
         }
+    }
+
+    private func writeRoutingConfiguration(_ candidate: RoutingConfiguration) throws {
+        let data = try SingBoxConfigurationGenerator.data(for: candidate, localNetworks: connectedIPv4Networks)
+        let live = try SingBoxConfigurationGenerator.liveConfiguration(for: candidate, localNetworks: connectedIPv4Networks)
+        let hasEngine = singBoxBinaryPath() != nil
+        if hasEngine { try validateWithSingBox(data) }
+        if isPatchedSingBox { try validateWithSingBox(live.base, policy: live.policy) }
+        let directory = try applicationSupportDirectory()
+        try writeGeneratedConfiguration(data)
+        try writeIfChanged(live.base, to: directory.appendingPathComponent("sing-box-base.json"))
+        try writeIfChanged(live.policy, to: directory.appendingPathComponent("sing-box-policy.json"))
+        validationMessage = hasEngine
+            ? "Конфигурация готова · \(candidate.applications.filter(\.enabled).count) программ"
+            : "Конфигурация создана · установите sing-box для проверки"
     }
 
     private func writeGeneratedConfiguration(_ data: Data) throws {

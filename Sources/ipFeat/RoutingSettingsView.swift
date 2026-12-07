@@ -37,6 +37,7 @@ private enum GroupEntry: Identifiable {
 struct RoutingSettingsView: View {
     @ObservedObject var store: RoutingStore
     let section: RoutingSettingsSection
+    var openProfiles: () -> Void = {}
     @State private var addError: String?
     @State private var processRouteError: String?
     @State private var expandedGroupIDs: Set<UUID> = []
@@ -59,27 +60,56 @@ struct RoutingSettingsView: View {
     @State private var isProgramsVisible = false
     @State private var trafficResetApplication: RoutedApplication?
     @State private var trafficResetError: String?
+    @State private var showsRoutingPriorities = false
+    @State private var priorityDestination: RoutingPriorityDestination?
     private let trafficTimer = Timer.publish(every: 2, on: .main, in: .common).autoconnect()
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                switch section {
-                case .programs:
-                    defaultRouteSection
-                    Divider()
-                    domainsSection
-                    Divider()
-                    ipRoutesSection
-                    Divider()
-                    applicationsSection
-                    Divider()
-                    redirectsSection
-                case .profiles:
-                    profilesSection
+        ScrollViewReader { scroll in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    switch section {
+                    case .programs:
+                        defaultRouteSection.id(RoutingPriorityDestination.defaultRoute)
+                        Divider()
+                        Button("Routing priorities", systemImage: "list.bullet") {
+                            showsRoutingPriorities = true
+                        }
+                        domainsSection.id(RoutingPriorityDestination.domains)
+                        Divider()
+                        ipRoutesSection.id(RoutingPriorityDestination.ipRoutes)
+                        Divider()
+                        applicationsSection.id(RoutingPriorityDestination.applications)
+                        Divider()
+                        redirectsSection.id(RoutingPriorityDestination.redirects)
+                    case .profiles:
+                        profilesSection
+                    }
+                }
+                .padding(20)
+            }
+            .sheet(isPresented: $showsRoutingPriorities, onDismiss: {
+                guard let destination = priorityDestination else { return }
+                priorityDestination = nil
+                switch destination {
+                case .profiles: openProfiles()
+                case .domains: isDomainsExpanded = true
+                case .ipRoutes: isIPRoutesExpanded = true
+                case .redirects: isRedirectsExpanded = true
+                case .applications, .defaultRoute: break
+                }
+                withAnimation { scroll.scrollTo(destination, anchor: .top) }
+            }) {
+                RoutingPrioritySheet(
+                    order: store.configuration.routingPriorityOrder,
+                    defaultRoute: defaultRouteTitle,
+                    showsWebKit: store.selectedWebKitProfileID != nil,
+                    save: store.applyRoutingPriorityOrder
+                ) { destination in
+                    priorityDestination = destination
+                    showsRoutingPriorities = false
                 }
             }
-            .padding(20)
         }
         .sheet(item: $editingDomainRule) { rule in
             DomainRuleEditorView(rule: rule, availableTags: store.outboundTags,
@@ -293,13 +323,6 @@ struct RoutingSettingsView: View {
             }
             .frame(maxWidth: 420)
             Text("The WebKit networking process can serve pages from multiple apps. This profile applies to all of them when no more specific process rule matches. New connections use the changed route; an unpatched engine may restart.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            Toggle("Ask for a route for unlisted processes", isOn: Binding(
-                get: { store.configuration.askUnknownProcesses },
-                set: { store.setAskUnknownProcesses($0) }
-            ))
-            Text("The first intercepted IPv4 flow opens prompt settings. Unknown, local, unidentified and every-connection prompts remain configurable in sing-box settings. Requires patch 1.14.4-17.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
