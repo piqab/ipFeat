@@ -12,6 +12,12 @@ PF_ANCHOR="/etc/pf.anchors/com.ipfeat"
 PF_TEMPLATE="$BASE_DIR/ipfeat-pf-template.conf"
 PF_BOOTSTRAP="$BASE_DIR/ipfeat-pf-bootstrap.conf"
 TUN_STATE="$BASE_DIR/tun-interface"
+NATIVE_DIR="$BASE_DIR/native-engine"
+NATIVE_REQUEST="$NATIVE_DIR/selection"
+NATIVE_PROFILE="$NATIVE_DIR/profile.json"
+NATIVE_BINARY="$NATIVE_DIR/ipfeat-engine"
+NATIVE_READY="$NATIVE_DIR/ready"
+NATIVE_POLICY_ACK="$BASE_DIR/native-policy-applied"
 
 log_message() {
     /usr/bin/logger -t "$LOG_TAG" -- "$1"
@@ -41,7 +47,21 @@ install_anchor() {
 
 activate_bootstrap() {
     /bin/rm -f "$TUN_STATE" "$TUN_STATE.new"
+    [[ ! -d "$NATIVE_DIR" ]] || /bin/rm -f "$NATIVE_READY" "$NATIVE_POLICY_ACK"
     [[ -f "$PF_BOOTSTRAP" ]] && install_anchor "$PF_BOOTSTRAP"
+}
+
+native_configuration_matches() {
+    [[ -s "$NATIVE_REQUEST" && -r "$CONFIG" && -n "$LIVE_POLICY" && -r "$LIVE_POLICY" ]] || return 1
+    local expected actual
+    expected=$(/usr/bin/head -n 1 "$NATIVE_REQUEST") || return 1
+    actual=$(/usr/bin/shasum -a 256 "$CONFIG" | /usr/bin/awk '{print $1}') || return 1
+    [[ -n "$actual" && "$actual" == "$expected" ]]
+}
+
+fall_back_to_sing_box() {
+    /bin/rm -f "$NATIVE_REQUEST"
+    log_message "$1; falling back to sing-box" ERROR
 }
 
 managed_tuns() {
@@ -111,14 +131,24 @@ while true; do
     if [[ -n "$LIVE_POLICY" ]]; then
         ARGS+=(--ipfeat-policy "$LIVE_POLICY")
     fi
-    if ! CHECK_OUTPUT=$("$SING_BOX" check "${ARGS[@]}" 2>&1); then
+    NATIVE=false
+    if [[ -f "$NATIVE_REQUEST" ]]; then
+        if native_configuration_matches && [[ -x "$NATIVE_BINARY" ]] &&
+           "$NATIVE_BINARY" tunnel -profile "$NATIVE_PROFILE" -policy "$LIVE_POLICY" -check; then
+            NATIVE=true
+        else
+            fall_back_to_sing_box "Native engine profile no longer matches the checked configuration"
+        fi
+    fi
+    if [[ "$NATIVE" == false ]] && ! CHECK_OUTPUT=$("$SING_BOX" check "${ARGS[@]}" 2>&1); then
         log_message "configuration check failed; sing-box was not started: $CHECK_OUTPUT" ERROR
         /bin/sleep 3
         continue
     fi
 
     if ! activate_bootstrap; then
-        log_message "could not activate bootstrap PF rules; refusing to start sing-box"
+        [[ "$NATIVE" == false ]] || fall_back_to_sing_box "Native engine could not activate bootstrap PF rules"
+        log_message "could not activate bootstrap PF rules; refusing to start the network engine"
         /bin/sleep 3
         continue
     fi
@@ -126,18 +156,30 @@ while true; do
 
     LAST_HASH=$(/usr/bin/shasum -a 256 "$CONFIG" | /usr/bin/awk '{print $1}')
     ENGINE_BINARY="${SING_BOX:A}"
+    if [[ "$NATIVE" == true ]]; then
+        ENGINE_BINARY="$NATIVE_BINARY"
+        ARGS=(tunnel -profile "$NATIVE_PROFILE" -policy "$LIVE_POLICY" -policy-ack "$NATIVE_POLICY_ACK" -ready "$NATIVE_READY")
+    else
+        ARGS=(run "${ARGS[@]}")
+    fi
     log_message "starting $ENGINE_BINARY"
     if [[ -n "$LIVE_POLICY" ]]; then
         export IPFEAT_TRAFFIC_PATH="${LIVE_POLICY:h}/traffic-stats.json"
     else
         unset IPFEAT_TRAFFIC_PATH
     fi
-    "$ENGINE_BINARY" run "${ARGS[@]}" &
+    "$ENGINE_BINARY" "${ARGS[@]}" &
     CHILD_PID=$!
 
     TUN_INTERFACE=""
-    for _ in {1..40}; do
+    START_ATTEMPTS=40
+    [[ "$NATIVE" == false ]] || START_ATTEMPTS=80
+    for (( attempt=0; attempt<START_ATTEMPTS; attempt++ )); do
         /bin/kill -0 "$CHILD_PID" 2>/dev/null || break
+        if [[ "$NATIVE" == true && "$(/bin/cat "$NATIVE_READY" 2>/dev/null)" != "$CHILD_PID" ]]; then
+            /bin/sleep 0.25
+            continue
+        fi
         if discovered=$(discover_managed_tun "$TUNS_BEFORE"); then
             TUN_INTERFACE="$discovered"
             break
@@ -145,6 +187,7 @@ while true; do
         /bin/sleep 0.25
     done
     if [[ -z "$TUN_INTERFACE" ]] || ! configure_tun_anchor "$TUN_INTERFACE"; then
+        [[ "$NATIVE" == false ]] || fall_back_to_sing_box "Native engine failed to bring up its TUN"
         log_message "managed TUN discovery or PF activation failed; restarting sing-box"
         activate_bootstrap >/dev/null 2>&1 || true
         /bin/kill -TERM "$CHILD_PID" 2>/dev/null || true
@@ -157,6 +200,11 @@ while true; do
 
     while /bin/kill -0 "$CHILD_PID" 2>/dev/null; do
         /bin/sleep 2
+        if [[ "$NATIVE" == true ]] && ! native_configuration_matches; then
+            fall_back_to_sing_box "The system engine selection or routing settings changed"
+            stop_child
+            break
+        fi
         if discovered=$(discover_managed_tun "$TUNS_BEFORE"); then
             if [[ "$discovered" != "$TUN_INTERFACE" ]]; then
                 if configure_tun_anchor "$discovered"; then
@@ -175,10 +223,10 @@ while true; do
             /bin/kill -TERM "$CHILD_PID" 2>/dev/null || true
             break
         fi
-        [[ -f "$CONFIG" ]] || continue
+        [[ "$NATIVE" == false && -f "$CONFIG" ]] || continue
         CURRENT_HASH=$(/usr/bin/shasum -a 256 "$CONFIG" | /usr/bin/awk '{print $1}')
         if [[ "$CURRENT_HASH" != "$LAST_HASH" ]]; then
-            if CHECK_OUTPUT=$("$SING_BOX" check "${ARGS[@]}" 2>&1); then
+            if CHECK_OUTPUT=$("$SING_BOX" check "${ARGS[@]:1}" 2>&1); then
                 log_message "restarting sing-box with checked configuration"
                 activate_bootstrap >/dev/null 2>&1 || true
                 /bin/kill -TERM "$CHILD_PID" 2>/dev/null || true
@@ -191,6 +239,9 @@ while true; do
 
     wait "$CHILD_PID" 2>/dev/null || true
     CHILD_PID=""
+    if [[ "$NATIVE" == true && -f "$NATIVE_REQUEST" ]]; then
+        fall_back_to_sing_box "Native engine stopped"
+    fi
     activate_bootstrap >/dev/null 2>&1 || true
     log_message "sing-box stopped; restarting with bootstrap PF rules"
     /bin/sleep 1

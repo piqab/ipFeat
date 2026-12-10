@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import Foundation
 
 @MainActor
@@ -19,6 +20,7 @@ final class RoutingStore: ObservableObject {
 
     private var connectedIPv4Networks: [LocalIPv4Network] = []
     private var networkTopologyTimer: Timer?
+    private var nativePromptSaveInFlight = false
 
     init() {
         if let data = UserDefaults.standard.data(forKey: Self.defaultsKey),
@@ -145,6 +147,54 @@ final class RoutingStore: ObservableObject {
 
     var selectedDefaultRoute: DefaultRoute {
         SingBoxConfigurationGenerator.defaultRoute(for: configuration)
+    }
+
+    func nativeSystemEngineInputs(resolver: String, useSystemDNS: Bool) throws -> (profile: Data, hashes: [String]) {
+        let profile = try NativeSystemConfiguration.profile(for: configuration, resolver: resolver, useSystemDNS: useSystemDNS)
+        let live = try SingBoxConfigurationGenerator.liveConfiguration(for: configuration,
+                                                                        localNetworks: connectedIPv4Networks)
+        let hashes = try NativeSystemConfiguration.installedConfigurationHashes(expectedBase: live.base,
+                                                                                  expectedPolicy: live.policy)
+        return (profile, hashes)
+    }
+
+    func saveNativePrompt(_ save: () throws -> Void) async throws {
+        guard !nativePromptSaveInFlight else {
+            throw RoutingConfigurationError.invalidMainConfiguration("Движок уже применяет другое решение. Повторите сохранение.")
+        }
+        nativePromptSaveInFlight = true
+        defer { nativePromptSaveInFlight = false }
+        let policy = try applicationSupportDirectory().appendingPathComponent("sing-box-policy.json")
+        let previous = configuration
+        let oldPolicy = try Data(contentsOf: policy)
+        try save()
+        let candidate = configuration
+        do {
+            let data = try Data(contentsOf: policy)
+            let expected = try SingBoxConfigurationGenerator.liveConfiguration(for: candidate, localNetworks: connectedIPv4Networks)
+            guard data == expected.policy else {
+                throw RoutingConfigurationError.invalidMainConfiguration("Не удалось записать правила нового движка.")
+            }
+            let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+            let marker = URL(fileURLWithPath: "/Library/Application Support/ipFeat/native-policy-applied")
+            let deadline = ContinuousClock.now + .seconds(5)
+            repeat {
+                if let confirmation = try? String(contentsOf: marker, encoding: .utf8),
+                   let applied = confirmation.split(whereSeparator: \.isWhitespace).last, applied == digest {
+                    return
+                }
+                try await Task.sleep(for: .milliseconds(80))
+            } while ContinuousClock.now < deadline
+            throw RoutingConfigurationError.invalidMainConfiguration("Движок ipFeat не подтвердил применение маршрута.")
+        } catch {
+            if configuration == candidate {
+                try writeIfChanged(oldPolicy, to: policy)
+                configuration = previous
+                persist()
+                regenerateConfiguration()
+            }
+            throw error
+        }
     }
 
     func setDefaultRoute(_ route: DefaultRoute) {
@@ -644,8 +694,8 @@ final class RoutingStore: ObservableObject {
             .map(configuration.effectiveRoute(for:))
     }
 
-    func saveIPRoute(_ address: String, route: DefaultRoute) throws {
-        guard SavedIPRoute.isIPv4(address), (LocalSingBoxPatch.activeRevision ?? 0) >= 21 else {
+    func saveIPRoute(_ address: String, route: DefaultRoute, nativeSystem: Bool = false) throws {
+        guard SavedIPRoute.isIPv4(address), nativeSystem || (LocalSingBoxPatch.activeRevision ?? 0) >= 21 else {
             throw RoutingConfigurationError.invalidMainConfiguration(AppLanguage.localized("Saving IP routes requires ipFeat patch 21 or later."))
         }
         let profile: RoutingProfile?
