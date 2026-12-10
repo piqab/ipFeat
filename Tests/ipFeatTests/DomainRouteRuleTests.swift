@@ -42,6 +42,7 @@ final class DomainRouteRuleTests: XCTestCase {
             SavedIPRoute(address: "203.0.113.15", profileID: proxyProfile.id)
         ]
         let live = try SingBoxConfigurationGenerator.liveConfiguration(for: configuration)
+        XCTAssertFalse(live.policy.contains(0x0A), "The live policy must stay compact to fit the sing-box size limit")
         let policy = try XCTUnwrap(JSONSerialization.jsonObject(with: live.policy) as? [String: Any])
         let rules = try XCTUnwrap(policy["rules"] as? [[String: Any]])
         func hasProcessCondition(_ rule: [String: Any]) -> Bool {

@@ -94,6 +94,21 @@ enum SingBoxConfigurationGenerator {
                 ["parent_id": permission.parentID?.uuidString ?? "", "process_path": $0]
             }
         }
+        var nativeLocalPermissions: [[String: String]] = []
+        func addNativeLocalPermission(_ path: String, parentID: String = "") {
+            for alias in executablePathAliases(path) {
+                nativeLocalPermissions.append(["parent_id": parentID, "process_path": alias])
+            }
+        }
+        for app in configuration.applications where app.enabled && app.allowLocalNetwork {
+            addNativeLocalPermission(app.executablePath)
+        }
+        for process in enabledProcesses where process.allowLocalNetwork {
+            addNativeLocalPermission(process.executablePath)
+        }
+        for choice in configuration.childCommandChoices where choice.allowLocalNetwork == true {
+            addNativeLocalPermission(choice.executablePath, parentID: choice.applicationID.uuidString)
+        }
         var ipRoutes: [String: String] = [:]
         for entry in configuration.savedIPRoutes where entry.enabled
             && configuration.effectiveProfileID(groupID: entry.groupID, profileID: entry.profileID) != nil {
@@ -120,6 +135,7 @@ enum SingBoxConfigurationGenerator {
                                                                  "unattributed_ip_routes": ipRoutes,
                                                                  "local_outbound": localDirectTag,
                                                                  "local_permissions": localPermissionRules,
+                                                                 "native_local_permissions": nativeLocalPermissions,
                                                                  "local_networks": orderedLocalNetworks(localNetworks).map {
                                                                      ["prefix": $0.cidr, "outbound": $0.outboundTag]
                                                                  },
@@ -128,7 +144,7 @@ enum SingBoxConfigurationGenerator {
                                                                  "known_process_paths": Array(Set(knownCommandPaths)).sorted(),
                                                                  "resolved_local_paths": Array(Set(resolvedPathAliases)).sorted(),
                                                                  "known_process_path_regex": Array(Set(knownAppPatterns)).sorted()],
-                                                options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+                                                options: [.sortedKeys, .withoutEscapingSlashes])
         return (base, policy)
     }
 

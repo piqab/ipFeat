@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Darwin
 import Foundation
 
@@ -8,7 +9,7 @@ final class ChildRoutePromptServer {
     private struct QueuedPrompt {
         let id: UUID
         let request: Request
-        let complete: (String, Bool) -> Void
+        let complete: (String?, Bool) -> Void
     }
 
     private struct ChildPromptKey: Hashable {
@@ -47,6 +48,12 @@ final class ChildRoutePromptServer {
         let local_destination: Bool?
         let local_decision: Bool?
         let every_connection: Bool?
+        let native_system: Bool?
+        let available_routes: [String]?
+
+        var isUnattributed: Bool {
+            kind == "unattributed" || kind == "local_unattributed" || kind == "every_unattributed"
+        }
     }
 
     private struct Reply: Encodable {
@@ -63,11 +70,13 @@ final class ChildRoutePromptServer {
     private var routeWindowOrder: [UUID] = []
     private var activeSetupPanels: [UUID: InterceptionSetupPanel] = [:]
     private var queuedPrompts: [QueuedPrompt] = []
-    private var activeQueuedPromptID: UUID?
+    private var activeQueuedPrompt: QueuedPrompt?
+    private var activeQueuedPanelID: UUID?
     private var childReplies: [ChildPromptKey: [(String, Bool) -> Void]] = [:]
     private var childPanelIDs: [ChildPromptKey: UUID] = [:]
     private let replyQueue = DispatchQueue(label: "local.ipfeat.child-route.replies")
     private var source: DispatchSourceRead?
+    private var configurationUpdates: AnyCancellable?
     var onPromptVisibilityChanged: (() -> Void)?
     var onFailure: ((String) -> Void)?
     var hasActivePanels: Bool { !activePanels.isEmpty || !activeSetupPanels.isEmpty }
@@ -142,15 +151,24 @@ final class ChildRoutePromptServer {
             // independently so one decision cannot delay another prompt.
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 guard let self else { Darwin.close(client); return }
-                self.handle(client)
+                self.handle(client, peerUID: peerUID)
             }
         }
         readSource.setCancelHandler { Darwin.close(fd) }
         source = readSource
         readSource.resume()
+        configurationUpdates = store.$configuration
+            .map(\.controlUnattributedConnections)
+            .removeDuplicates()
+            .sink { [weak self] enabled in
+                guard !enabled else { return }
+                Task { @MainActor [weak self] in self?.closeDisabledUnattributedPrompts() }
+            }
     }
 
     func stop() {
+        configurationUpdates?.cancel()
+        configurationUpdates = nil
         source?.cancel()
         source = nil
         for panel in Array(activePanels.values) { panel.dismiss() }
@@ -161,7 +179,7 @@ final class ChildRoutePromptServer {
         try? FileManager.default.removeItem(atPath: path)
     }
 
-    nonisolated private func handle(_ fd: Int32) {
+    nonisolated private func handle(_ fd: Int32, peerUID: uid_t) {
         var awaitingDecision = false
         defer { if !awaitingDecision { Darwin.close(fd) } }
         var noSIGPIPE: Int32 = 1
@@ -188,16 +206,44 @@ final class ChildRoutePromptServer {
             return
         }
         guard request.kind != "policy_applied" else { return }
+        guard request.native_system != true || peerUID == 0 else { return }
         awaitingDecision = true
         Task { @MainActor [weak self] in
             guard let self else { Darwin.close(fd); return }
-            self.presentPrompt(request) { [weak self] route, local in
-                guard let self else { Darwin.close(fd); return }
+            let id = UUID()
+            let watcher = self.watchUnattributedRequest(request, id: id, fd: fd)
+            var answered = false
+            self.presentPrompt(request, id: id) { [weak self] route, local in
+                guard !answered else { return }
+                answered = true
+                watcher?.cancel()
+                guard let self, let route else { Darwin.close(fd); return }
                 self.replyQueue.async {
                     self.sendReply(fd, id: request.id, route: route, localPermission: local)
                 }
             }
         }
+    }
+
+    private func watchUnattributedRequest(_ request: Request, id: UUID, fd: Int32) -> DispatchSourceRead? {
+        guard request.isUnattributed else { return nil }
+        let observer = Darwin.dup(fd)
+        guard observer >= 0 else { return nil }
+        let notification = DispatchSemaphore(value: 1)
+        let watcher = DispatchSource.makeReadSource(fileDescriptor: observer, queue: queue)
+        watcher.setCancelHandler { Darwin.close(observer) }
+        watcher.setEventHandler { [weak self] in
+            guard notification.wait(timeout: .now()) == .success else { return }
+            var byte: UInt8 = 0
+            let result = Darwin.recv(observer, &byte, 1, MSG_PEEK | MSG_DONTWAIT)
+            if result < 0 && (errno == EAGAIN || errno == EINTR) {
+                notification.signal()
+                return
+            }
+            Task { @MainActor [weak self] in self?.discardDisconnectedPrompt(id) }
+        }
+        watcher.resume()
+        return watcher
     }
 
     nonisolated private func sendReply(_ fd: Int32, id: String, route: String, localPermission: Bool) {
@@ -220,23 +266,27 @@ final class ChildRoutePromptServer {
 
     private func reportFailure(_ message: String) { onFailure?(message) }
 
-    private func presentPrompt(_ request: Request, complete: @escaping (String, Bool) -> Void) {
+    private func presentPrompt(_ request: Request, id: UUID, complete: @escaping (String?, Bool) -> Void) {
+        if request.isUnattributed, !store.configuration.controlUnattributedConnections {
+            complete("\u{0}policy", false)
+            return
+        }
         if request.kind == "setup" {
-            presentInitialSetup(complete: complete)
+            presentInitialSetup(native: request.native_system == true) { complete($0, $1) }
             return
         }
         if let key = ChildPromptKey(request) {
             if childReplies[key] != nil {
-                childReplies[key, default: []].append(complete)
+                childReplies[key, default: []].append { complete($0, $1) }
                 return
             }
-            childReplies[key] = [complete]
+            childReplies[key] = [{ complete($0, $1) }]
             presentRoutePrompt(request, childKey: key) { [weak self] route, local in
                 self?.completeChildPrompt(key, route: route, local: local)
             }
             return
         }
-        queuedPrompts.append(QueuedPrompt(id: UUID(), request: request, complete: complete))
+        queuedPrompts.append(QueuedPrompt(id: id, request: request, complete: complete))
         presentNextQueuedPrompt()
     }
 
@@ -264,25 +314,57 @@ final class ChildRoutePromptServer {
     }
 
     private func presentNextQueuedPrompt() {
-        guard activeQueuedPromptID == nil, !queuedPrompts.isEmpty else { return }
+        guard activeQueuedPrompt == nil, !queuedPrompts.isEmpty else { return }
         let item = queuedPrompts.removeFirst()
-        activeQueuedPromptID = item.id
-        presentRoutePrompt(item.request) { [weak self] route, local in
+        activeQueuedPrompt = item
+        presentRoutePrompt(item.request, queuedID: item.id) { [weak self] route, local in
+            guard let self, self.activeQueuedPrompt?.id == item.id else { return }
             item.complete(route, local)
-            guard let self else { return }
-            self.activeQueuedPromptID = nil
+            self.activeQueuedPrompt = nil
+            self.activeQueuedPanelID = nil
             self.presentNextQueuedPrompt()
         }
     }
 
+    private func closeDisabledUnattributedPrompts() {
+        guard !store.configuration.controlUnattributedConnections else { return }
+        let disabled = queuedPrompts.filter { $0.request.isUnattributed }
+        queuedPrompts.removeAll { $0.request.isUnattributed }
+        for item in disabled { item.complete("\u{0}policy", false) }
+        if let item = activeQueuedPrompt, item.request.isUnattributed {
+            discardPrompt(item.id, route: "\u{0}policy")
+        }
+    }
+
+    private func discardDisconnectedPrompt(_ id: UUID) {
+        discardPrompt(id, route: nil)
+    }
+
+    private func discardPrompt(_ id: UUID, route: String?) {
+        if let item = activeQueuedPrompt, item.id == id {
+            activeQueuedPrompt = nil
+            if let panelID = activeQueuedPanelID {
+                removeRoutePanel(panelID)?.closeAfterDecision()
+            }
+            activeQueuedPanelID = nil
+            item.complete(route, false)
+            onPromptVisibilityChanged?()
+            presentNextQueuedPrompt()
+        } else if let index = queuedPrompts.firstIndex(where: { $0.id == id }) {
+            queuedPrompts.remove(at: index).complete(route, false)
+        }
+    }
+
     private func presentRoutePrompt(_ request: Request, childKey: ChildPromptKey? = nil,
+                                    queuedID: UUID? = nil,
                                     complete: @escaping (String, Bool) -> Void) {
         let isGenericEvery = request.kind == "every" || request.kind == "every_unattributed"
         let isEvery = isGenericEvery || request.every_connection == true
         let isSharedChild = request.kind == "shared_child"
         let isLocalChild = (request.kind == "child" || isSharedChild) && request.local_destination == true
-        let isUnattributed = request.kind == "unattributed" || request.kind == "every_unattributed" || request.kind == "local_unattributed"
-        let destinationIP = isUnattributed && (LocalSingBoxPatch.activeRevision ?? 0) >= 21
+        let isUnattributed = request.isUnattributed
+        let native = request.native_system == true
+        let destinationIP = isUnattributed && (native || (LocalSingBoxPatch.activeRevision ?? 0) >= 21)
             ? request.destination?.split(separator: ":", maxSplits: 1).first.map(String.init)
                 .flatMap { SavedIPRoute.isIPv4($0) ? $0 : nil }
             : nil
@@ -356,7 +438,7 @@ final class ChildRoutePromptServer {
             : String(format: AppLanguage.localized("%@ opened an IPv4 connection from %@%@. Choose its route."),
                      processName, parentName,
                      immediateParentName.map { String(format: AppLanguage.localized(" through %@"), $0) } ?? "")
-        var options = store.outboundTags.map {
+        var options = store.outboundTags.filter { !native || request.available_routes?.contains($0) == true }.map {
             RoutePromptOption(label: store.configuration.outboundDisplayName(for: $0), route: .outbound($0))
         } + [RoutePromptOption(label: RoutingProfile.block.displayName, route: .block)]
         if separateLocal || isLocalChild || request.kind == "local" {
@@ -378,18 +460,27 @@ final class ChildRoutePromptServer {
             options: options, offset: activePanels.count
         ) { [weak self] decision in
             guard let self else { complete("reject", false); return }
-            if case .saveIP(let route) = decision, let destinationIP {
-                try self.store.saveIPRoute(destinationIP, route: route)
-            }
-            if case .selected(let selected, let allowLocal) = decision {
-                let parentID = isUnknown || isSharedChild ? nil : appID
-                if separateLocal, case .outbound = selected {
-                    try self.store.setLocalNetworkAccess(true, executablePath: request.command_path, parentID: parentID)
-                } else {
-                    try self.store.savePromptRoute(applicationID: parentID, executablePath: request.command_path,
-                                                   route: selected, allowLocalNetwork: allowLocal,
-                                                   forceSharedProcess: isSharedChild || (!separateLocal && request.kind == "local"))
+            let save = {
+                if case .saveIP(let route) = decision, let destinationIP {
+                    try self.store.saveIPRoute(destinationIP, route: route, nativeSystem: native)
                 }
+                if case .selected(let selected, let allowLocal) = decision {
+                    let parentID = isUnknown || isSharedChild ? nil : appID
+                    if separateLocal, case .outbound = selected {
+                        try self.store.setLocalNetworkAccess(true, executablePath: request.command_path, parentID: parentID)
+                    } else {
+                        try self.store.savePromptRoute(applicationID: parentID, executablePath: request.command_path,
+                                                       route: selected, allowLocalNetwork: allowLocal,
+                                                       forceSharedProcess: isSharedChild || (!separateLocal && request.kind == "local"))
+                    }
+                }
+            }
+            switch decision {
+            case .saveIP, .selected:
+                if native { try await self.store.saveNativePrompt(save) } else { try save() }
+            default: break
+            }
+            if case .selected = decision {
                 if let childKey {
                     // A saved choice applies to this command's other pending destinations.
                     let matchingKeys = self.childReplies.keys.filter { $0 != childKey && $0.matchesSavedRoute(childKey) }
@@ -417,6 +508,7 @@ final class ChildRoutePromptServer {
             complete(Self.routeString(for: decision), Self.allowsLocalNetwork(decision))
         }
         activePanels[id] = panel
+        if queuedID != nil { activeQueuedPanelID = id }
         routeWindowOrder.append(id)
         updateRouteWindowNumbers()
         if let childKey { childPanelIDs[childKey] = id }
@@ -424,7 +516,7 @@ final class ChildRoutePromptServer {
         panel.show()
     }
 
-    private func presentInitialSetup(complete: @escaping (String, Bool) -> Void) {
+    private func presentInitialSetup(native: Bool, complete: @escaping (String, Bool) -> Void) {
         if store.configuration.interceptionPromptConfigured {
             complete("\u{0}policy", false)
             return
@@ -441,13 +533,28 @@ final class ChildRoutePromptServer {
             self.activeSetupPanels.removeValue(forKey: id)
             self.onPromptVisibilityChanged?()
             guard let options else { complete("reject", false); return }
-            self.store.completeInterceptionPromptSetup(
-                askUnknown: options.askUnknownProcesses,
-                promptLocal: options.promptLocalConnections,
-                controlUnattributed: options.controlUnattributedConnections,
-                promptEvery: options.promptEveryConnection
-            )
-            complete("\u{0}policy", false)
+            let save = {
+                self.store.completeInterceptionPromptSetup(
+                    askUnknown: options.askUnknownProcesses,
+                    promptLocal: options.promptLocalConnections,
+                    controlUnattributed: options.controlUnattributedConnections,
+                    promptEvery: options.promptEveryConnection
+                )
+            }
+            if native {
+                Task { @MainActor in
+                    do {
+                        try await self.store.saveNativePrompt(save)
+                        complete("\u{0}policy", false)
+                    } catch {
+                        self.reportFailure(error.localizedDescription)
+                        complete("reject", false)
+                    }
+                }
+            } else {
+                save()
+                complete("\u{0}policy", false)
+            }
         }
         activeSetupPanels[id] = panel
         onPromptVisibilityChanged?()

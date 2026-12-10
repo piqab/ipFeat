@@ -61,6 +61,11 @@ PF_COMMITTED=true
 /bin/rm -f "/Library/Application Support/ipFeat/ipfeat-pf-bootstrap.conf"
 /bin/rm -f "/Library/Application Support/ipFeat/tun-interface" "/Library/Application Support/ipFeat/tun-interface.new"
 /bin/rm -f "/Library/Application Support/ipFeat/ipFeatUpdater"
+/bin/rm -f "/Library/Application Support/ipFeat/native-engine/selection" \
+    "/Library/Application Support/ipFeat/native-engine/ready" \
+    "/Library/Application Support/ipFeat/native-policy-applied" \
+    "/Library/Application Support/ipFeat/native-engine/profile.json" \
+    "/Library/Application Support/ipFeat/native-engine/ipfeat-engine"
 /bin/rm -f /usr/local/bin/ipfeat-recover
 /usr/bin/dscl . -delete /Groups/_ipfeat_engine 2>/dev/null || true
 
