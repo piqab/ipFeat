@@ -84,6 +84,8 @@ final class RoutePromptPanel: NSObject, NSWindowDelegate {
         finish(.blocked)
     }
 
+    func windowShouldClose(_ sender: NSWindow) -> Bool { !deciding }
+
     private func finish(_ decision: RoutePromptDecision) {
         guard !finished, !deciding else { return }
         deciding = true

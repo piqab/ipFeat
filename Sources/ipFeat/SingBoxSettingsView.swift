@@ -21,6 +21,11 @@ struct SingBoxSettingsView: View {
     @ObservedObject var store: RoutingStore
     @StateObject private var engine = EngineManager()
     @StateObject private var service = NetworkServiceManager()
+    @StateObject private var localEngineTrial = LocalEngineTrial()
+    @State private var trialConnectionID: UUID?
+    @State private var selectedNativeSystemEngine = false
+    @AppStorage("nativeSystemDNSIPv4") private var nativeSystemDNS = ""
+    @AppStorage("nativeUsesSystemDNS") private var nativeUsesSystemDNS = true
     @State private var selectedPatchRevision = LocalSingBoxPatch.latestRevision
     @State private var diffCandidate = ""
     @State private var showHistoryDiff = false
@@ -53,8 +58,16 @@ struct SingBoxSettingsView: View {
                 AppPreferencesSection()
                 Divider()
                 serviceSection
+                if LocalEngineTrial.isAvailable || service.snapshot.nativeEngineActive {
+                    Divider()
+                    systemEngineSection
+                }
                 Divider()
                 engineSection
+                if LocalEngineTrial.isAvailable {
+                    Divider()
+                    localEngineTrialSection
+                }
                 Divider()
                 clientConnectionsSection
                 Divider()
@@ -66,6 +79,13 @@ struct SingBoxSettingsView: View {
                 archiveSection
             }
             .padding(20)
+        }
+        .onDisappear { localEngineTrial.stop() }
+        .onChange(of: service.snapshot.nativeEngineActive) { active in
+            selectedNativeSystemEngine = active
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
+            localEngineTrial.stop()
         }
         .onAppear {
             engine.refreshLocalState()
@@ -149,6 +169,78 @@ struct SingBoxSettingsView: View {
         }
     }
 
+    private var localEngineTrialSection: some View {
+        let connections = store.configuration.clientConnections.filter { $0.protocolName == "shadowsocks" }
+        let selected = connections.first { $0.id == trialConnectionID } ?? connections.first
+        return VStack(alignment: .leading, spacing: 8) {
+            Text("Экспериментальный движок ipFeat").font(.headline)
+            Picker("Сервер Shadowsocks", selection: Binding(
+                get: { selected?.id },
+                set: { trialConnectionID = $0 }
+            )) {
+                if connections.isEmpty { Text("Нет серверов Shadowsocks").tag(UUID?.none) }
+                ForEach(connections) { connection in Text(connection.name).tag(Optional(connection.id)) }
+            }
+            .disabled(localEngineTrial.active)
+            Toggle("Включить тестовый SOCKS5", isOn: Binding(
+                get: { localEngineTrial.active },
+                set: { enabled in
+                    if enabled, let selected {
+                        localEngineTrial.start(connection: selected, configuration: store.configuration)
+                    } else {
+                        localEngineTrial.stop()
+                    }
+                }
+            ))
+            .disabled(selected == nil && !localEngineTrial.active)
+            Text("Для проверки укажите этот SOCKS5 в отдельной программе. Системные маршруты обслуживает текущий sing-box.")
+                .font(.caption).foregroundStyle(.secondary)
+            if !localEngineTrial.endpoint.isEmpty {
+                Text(localEngineTrial.endpoint).font(.body.monospaced()).textSelection(.enabled)
+            }
+            if !localEngineTrial.errorMessage.isEmpty {
+                Text(localEngineTrial.errorMessage).font(.caption).foregroundStyle(.red)
+            }
+        }
+    }
+
+    private var systemEngineSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Системный движок").font(.headline)
+            Picker("Движок", selection: $selectedNativeSystemEngine) {
+                Text("sing-box").tag(false)
+                Text("ipFeat (экспериментальный)").tag(true)
+            }
+            .pickerStyle(.segmented)
+            .disabled(service.busy || engine.isInstalling)
+            if selectedNativeSystemEngine && !service.snapshot.nativeEngineActive {
+                Picker("DNS", selection: $nativeUsesSystemDNS) {
+                    Text("Системный DNS macOS · напрямую").tag(true)
+                    Text("Ручной IPv4-адрес DNS").tag(false)
+                }
+                if !nativeUsesSystemDNS {
+                    TextField("IPv4 DNS-сервера", text: $nativeSystemDNS)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(maxWidth: 260)
+                }
+                Text("Поддерживаются direct, Shadowsocks, VLESS, VMess, Trojan, Hysteria2 и AnyTLS. Переключение прерывает текущие соединения.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Button("Применить движок") {
+                Task {
+                    await service.selectSystemEngine(native: selectedNativeSystemEngine,
+                                                     store: store, resolver: nativeSystemDNS,
+                                                     useSystemDNS: nativeUsesSystemDNS)
+                    selectedNativeSystemEngine = service.snapshot.nativeEngineActive
+                }
+            }
+            .disabled(service.busy || engine.isInstalling || !service.snapshot.networkLoaded ||
+                      selectedNativeSystemEngine == service.snapshot.nativeEngineActive ||
+                      (selectedNativeSystemEngine && (!LocalEngineTrial.isAvailable ||
+                       !service.snapshot.networkHealthy || !service.snapshot.externalEngines.isEmpty)))
+        }
+    }
+
     private var serviceSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
@@ -157,7 +249,7 @@ struct SingBoxSettingsView: View {
                 Button("Refresh status") { Task { await service.refresh() } }.disabled(service.busy)
             }
             let state = service.snapshot
-            Label(state.networkHealthy ? "Running · ipFeat controls sing-box" :
+            Label(state.networkHealthy ? (state.nativeEngineActive ? "Работает · системный движок ipFeat" : "Running · ipFeat controls sing-box") :
                     state.networkInstalled ? "Installed · not fully running" :
                     state.pfConfigured ? "Service removed · PF cleanup required" : "Not installed",
                   systemImage: state.networkHealthy ? "checkmark.circle.fill" : "exclamationmark.triangle")
@@ -194,7 +286,7 @@ struct SingBoxSettingsView: View {
                         engine.refreshLocalState()
                     }
                 }
-                .disabled(service.busy || engine.isInstalling || !state.externalEngines.isEmpty)
+                .disabled(service.busy || engine.isInstalling || state.nativeEngineActive || !state.externalEngines.isEmpty)
                 Button("Restart network service") { Task { await service.restart() } }
                     .disabled(service.busy || !state.networkLoaded)
                 Button("Remove services", role: .destructive) { showServiceRemovalConfirmation = true }
@@ -242,11 +334,12 @@ struct SingBoxSettingsView: View {
                     }
                 }
                 .disabled(engine.isInstalling || service.busy || !service.snapshot.externalEngines.isEmpty ||
+                          service.snapshot.nativeEngineActive ||
                           (service.snapshot.networkHealthy && engine.activePatchRevision == selectedPatchRevision &&
                            LocalSingBoxPatch.isNamedPatch(selectedPatchRevision)))
                 if engine.isPatched {
                     Button("Вернуть официальный") { Task { await engine.removePatch(); await service.refresh() } }
-                        .disabled(engine.isInstalling || service.busy)
+                        .disabled(engine.isInstalling || service.busy || service.snapshot.nativeEngineActive)
                 }
             }
             VStack(alignment: .leading, spacing: 6) {
@@ -263,7 +356,7 @@ struct SingBoxSettingsView: View {
                     ))
                     .disabled((engine.activePatchRevision ?? 0) < 11)
                 }
-                Toggle("Контролировать соединения без определённого процесса", isOn: Binding(
+                Toggle("Запрашивать маршрут для неопознанных IPv4-соединений", isOn: Binding(
                     get: { store.configuration.controlUnattributedConnections },
                     set: { store.setControlUnattributedConnections($0) }
                 ))
