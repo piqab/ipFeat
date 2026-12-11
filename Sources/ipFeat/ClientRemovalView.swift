@@ -137,7 +137,7 @@ struct ClientRemovalView: View {
                 Button("Удалить только с Mac", role: .destructive) { confirm(.local) }
                     .disabled(isBusy || isRemoved)
                 Button("Удалить с VPS и Mac", role: .destructive) { confirm(.serverAndLocal) }
-                    .disabled(isBusy || isRemoved ||
+                    .disabled(isBusy || isRemoved || connection.nativeServerInstance != nil ||
                               (sshAuthentication == "password" ? rootPassword.isEmpty : identityFile.isEmpty))
             }
         }
@@ -190,6 +190,10 @@ struct ClientRemovalView: View {
     }
 
     private func removeFromServerAndMac() async {
+        guard connection.nativeServerInstance == nil else {
+            status = "Используйте управление отдельной службой ipfeat-server на VPS."
+            return
+        }
         do {
             try store.previewClientRemoval(connection.id, replacementProfileID: replacementProfileID)
         } catch {

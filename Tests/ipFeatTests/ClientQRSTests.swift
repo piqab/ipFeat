@@ -107,6 +107,43 @@ final class ClientQRSTests: XCTestCase {
         XCTAssertEqual(offset, body.count)
     }
 
+    func testNativeEngineImportsCurrentQRSIncludingParity() throws {
+        guard let binary = ProcessInfo.processInfo.environment["IPFEAT_NATIVE_ENGINE"] else {
+            throw XCTSkip("Set IPFEAT_NATIVE_ENGINE to test cross-language QR import")
+        }
+        let connection = ClientConnection(name: "Профиль ipFeat", outboundTag: "test",
+                                          serverIPv4: "203.0.113.10", protocolName: "shadowsocks",
+                                          singBoxVersion: "1.14.4")
+        let main = #"{"outbounds":[{"tag":"test","type":"shadowsocks","server":"203.0.113.10","server_port":443,"method":"2022-blake3-aes-128-gcm","password":"AAAAAAAAAAAAAAAAAAAAAA=="}]}"#
+        let rules = (0..<80).map { _ in DomainRouteRule(pattern: "\(UUID().uuidString).example", outboundTag: "direct") }
+        let config = try ClientQRS.androidConfiguration(connection: connection, mainJSON: main, domainRules: rules)
+        let profile = try ClientQRS.profileData(name: connection.name, config: config)
+        let frames = try ClientQRS.frames(profileData: profile)
+        XCTAssertGreaterThan(frames.count, 2)
+        let output = FileManager.default.temporaryDirectory.appendingPathComponent("ipfeat-native-qrs-\(UUID()).json")
+        defer { try? FileManager.default.removeItem(at: output) }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: binary)
+        process.arguments = ["import-qrs", "-output", output.path]
+        let input = Pipe()
+        let errors = Pipe()
+        process.standardInput = input
+        process.standardError = errors
+        try process.run()
+        try input.fileHandleForWriting.write(contentsOf: Data(frames.dropFirst().joined(separator: "\n").utf8))
+        try input.fileHandleForWriting.close()
+        process.waitUntilExit()
+        let message = String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        guard process.terminationStatus == 0 else {
+            return XCTFail("QR import failed: \(message)")
+        }
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: output)) as? [String: Any])
+        XCTAssertEqual(json["name"] as? String, connection.name)
+        XCTAssertEqual(json["default_route"] as? String, connection.outboundTag)
+        XCTAssertEqual((json["rules"] as? [[String: Any]])?.count, rules.count)
+        XCTAssertEqual(json["block_ipv6"] as? Bool, true)
+    }
+
     private func readLE(_ data: Data, _ offset: Int) -> UInt32 {
         data[offset..<(offset + 4)].enumerated().reduce(0) { $0 | UInt32($1.element) << (8 * $1.offset) }
     }

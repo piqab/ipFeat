@@ -6,6 +6,7 @@ struct NetworkServiceSnapshot: Sendable {
     var networkLoaded = false
     var supervisorPID: Int?
     var managedEnginePID: Int?
+    var nativeEngineActive = false
     var updaterInstalled = false
     var updaterLoaded = false
     var pfConfigured = false
@@ -32,6 +33,26 @@ final class NetworkServiceManager: ObservableObject {
         await operate(script: "install-network-service.sh", arguments: ["--patch", String(patchRevision)])
     }
     func remove() async { await operate(script: "uninstall-network-service.sh") }
+
+    func selectSystemEngine(native: Bool, store: RoutingStore, resolver: String, useSystemDNS: Bool) async {
+        guard !busy else { return }
+        if !native {
+            await operate(script: "switch-system-engine.sh", arguments: ["sing-box"])
+            return
+        }
+        do {
+            let inputs = try store.nativeSystemEngineInputs(resolver: resolver, useSystemDNS: useSystemDNS)
+            let staging = FileManager.default.temporaryDirectory.appendingPathComponent("ipfeat-native-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: false,
+                                                    attributes: [.posixPermissions: 0o700])
+            defer { try? FileManager.default.removeItem(at: staging) }
+            let candidate = staging.appendingPathComponent("profile.json")
+            try inputs.profile.write(to: candidate, options: .atomic)
+            await operate(script: "switch-system-engine.sh", arguments: ["ipfeat", candidate.path] + inputs.hashes)
+        } catch {
+            message = error.localizedDescription
+        }
+    }
 
     func restart() async {
         guard !busy else { return }
@@ -104,9 +125,11 @@ final class NetworkServiceManager: ObservableObject {
             for pidLine in children.output.split(separator: "\n") {
                 guard let pid = Int(pidLine.trimmingCharacters(in: .whitespacesAndNewlines)) else { continue }
                 let details = run("/bin/ps", ["-p", String(pid), "-o", "ppid=", "-o", "command="])
-                guard let parsed = processDetails(details.output), parsed.parent == supervisorPID,
-                      isManagedEngineCommand(parsed.command, expectedPath: managedBinaryPath) else { continue }
+                guard let parsed = processDetails(details.output), parsed.parent == supervisorPID else { continue }
+                let native = parsed.command.hasPrefix("/Library/Application Support/ipFeat/native-engine/ipfeat-engine tunnel ")
+                guard native || isManagedEngineCommand(parsed.command, expectedPath: managedBinaryPath) else { continue }
                 result.managedEnginePID = pid
+                result.nativeEngineActive = native
                 break
             }
         }
