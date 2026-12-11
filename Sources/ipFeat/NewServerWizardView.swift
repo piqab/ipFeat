@@ -32,6 +32,7 @@ struct NewServerWizardView: View {
     @State private var status = ""
     @State private var isDeploying = false
     @State private var showDeploymentLog = false
+    @State private var showNativeServer = false
     @State private var validated = false
     @State private var manualArchitecture = "amd64"
     @State private var pendingInstallation: PendingServerInstallation?
@@ -46,6 +47,7 @@ struct NewServerWizardView: View {
             HStack {
                 Text("Новый сервер sing-box").font(.title2.weight(.semibold))
                 Spacer()
+                Button("Установить сервер ipFeat") { showNativeServer = true }.disabled(isDeploying)
                 Text("Версия \(engine.installedVersion ?? "не установлена")")
                     .foregroundStyle(.secondary)
             }
@@ -175,6 +177,7 @@ struct NewServerWizardView: View {
         .onChange(of: tlsMode) { _ in validated = false }
         .onChange(of: tlsDomain) { _ in validated = false }
         .onChange(of: tlsEmail) { _ in validated = false }
+        .sheet(isPresented: $showNativeServer) { NativeServerInstallView(store: store) }
         .sheet(isPresented: $showDeploymentLog) { ServerDeploymentLogView(model: deploymentLog) }
         .onAppear {
             engine.refreshLocalState()

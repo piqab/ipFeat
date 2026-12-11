@@ -8,10 +8,17 @@ package main
 import "C"
 
 import (
+	"bytes"
+	"context"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"image"
+	"image/png"
+	"net"
 	"runtime"
 	"sync"
+	"time"
 	"unicode/utf16"
 	"unsafe"
 
@@ -86,7 +93,7 @@ func outputError(env *C.JNIEnv, err error) C.jstring {
 }
 
 //export Java_app_ipfeat_android_Native_start
-func Java_app_ipfeat_android_Native_start(env *C.JNIEnv, klass C.jclass, generation C.jlong, fd C.jint, config, dns C.jstring) C.jstring {
+func Java_app_ipfeat_android_Native_start(env *C.JNIEnv, klass C.jclass, generation C.jlong, fd C.jint, config, dns, serviceDNS C.jstring, connectionLog C.jboolean) C.jstring {
 	if C.ipfeat_init(env, klass) == 0 {
 		_ = unix.Close(int(fd))
 		return outputString(env, "Could not initialize app control")
@@ -98,7 +105,7 @@ func Java_app_ipfeat_android_Native_start(env *C.JNIEnv, klass C.jclass, generat
 		return outputString(env, "App control is already running")
 	}
 	var err error
-	vpn, err = engine.StartAndroidVPN(int(fd), javaString(env, config), javaString(env, dns), androidHooks{generation})
+	vpn, err = engine.StartAndroidVPN(int(fd), javaString(env, config), javaString(env, dns), javaString(env, serviceDNS), androidHooks{generation}, connectionLog != 0)
 	if err == nil {
 		vpnGeneration = generation
 	}
@@ -135,9 +142,195 @@ func Java_app_ipfeat_android_Native_reload(env *C.JNIEnv, _ C.jclass, generation
 	return outputError(env, vpn.ReloadConfiguration(javaString(env, config)))
 }
 
+func activeVPN(generation C.jlong) *engine.AndroidVPN {
+	vpnMu.Lock()
+	defer vpnMu.Unlock()
+	if vpnGeneration != generation {
+		return nil
+	}
+	return vpn
+}
+
+//export Java_app_ipfeat_android_Native_traffic
+func Java_app_ipfeat_android_Native_traffic(env *C.JNIEnv, _ C.jclass, generation C.jlong) C.jstring {
+	active := activeVPN(generation)
+	if active == nil {
+		return outputString(env, "[]")
+	}
+	payload, err := json.Marshal(active.TrafficSnapshot())
+	if err != nil {
+		return outputString(env, "[]")
+	}
+	return outputString(env, string(payload))
+}
+
+//export Java_app_ipfeat_android_Native_topTraffic
+func Java_app_ipfeat_android_Native_topTraffic(env *C.JNIEnv, _ C.jclass, generation C.jlong) C.jstring {
+	active := activeVPN(generation)
+	if active == nil {
+		return outputString(env, "{}")
+	}
+	payload, err := json.Marshal(active.TopTraffic())
+	if err != nil {
+		return outputString(env, "{}")
+	}
+	return outputString(env, string(payload))
+}
+
+//export Java_app_ipfeat_android_Native_setConnectionLog
+func Java_app_ipfeat_android_Native_setConnectionLog(env *C.JNIEnv, klass C.jclass, generation C.jlong, enabled C.jboolean) {
+	if active := activeVPN(generation); active != nil {
+		active.SetConnectionLog(enabled != 0)
+	}
+}
+
+//export Java_app_ipfeat_android_Native_drainConnectionLog
+func Java_app_ipfeat_android_Native_drainConnectionLog(env *C.JNIEnv, _ C.jclass, generation C.jlong) C.jstring {
+	if active := activeVPN(generation); active != nil {
+		if events := active.DrainConnectionLog(); len(events) != 0 {
+			if payload, err := json.Marshal(events); err == nil {
+				return outputString(env, string(payload))
+			}
+		}
+	}
+	return outputString(env, "[]")
+}
+
+//export Java_app_ipfeat_android_Native_activationExpiration
+func Java_app_ipfeat_android_Native_activationExpiration(env *C.JNIEnv, _ C.jclass, input C.jstring) C.jlong {
+	var activation engine.AndroidActivation
+	if json.Unmarshal([]byte(javaString(env, input)), &activation) != nil {
+		return 0
+	}
+	return C.jlong(engine.AndroidActivationExpiration(activation))
+}
+
+func provisioningSSHDial(generation C.jlong) (func(context.Context, string, string) (net.Conn, error), error) {
+	if h := activeVPN(generation); h != nil {
+		return h.DialProvisioningSSH, nil
+	}
+	if generation != 0 {
+		return nil, errors.New("App control is transitioning. Retry when it is ready.")
+	}
+	return (&net.Dialer{Timeout: 20 * time.Second}).DialContext, nil
+}
+
+//export Java_app_ipfeat_android_Native_probeServerSSH
+func Java_app_ipfeat_android_Native_probeServerSSH(env *C.JNIEnv, _ C.jclass, generation C.jlong, host C.jstring, port C.jint, proof C.jstring) C.jstring {
+	var activation engine.AndroidActivation
+	if json.Unmarshal([]byte(javaString(env, proof)), &activation) != nil || engine.AndroidActivationExpiration(activation) == 0 {
+		return outputString(env, "Android activation required")
+	}
+	dial, err := provisioningSSHDial(generation)
+	if err != nil {
+		return outputError(env, err)
+	}
+	ctx, cancel := context.WithDeadline(context.Background(), time.Unix(engine.AndroidActivationExpiration(activation), 0))
+	defer cancel()
+	fingerprint, err := engine.ProbeServerSSH(ctx, javaString(env, host), int(port), dial)
+	if err != nil {
+		return outputError(env, err)
+	}
+	return outputString(env, fingerprint)
+}
+
+//export Java_app_ipfeat_android_Native_removeServer
+func Java_app_ipfeat_android_Native_removeServer(env *C.JNIEnv, _ C.jclass, generation C.jlong, request, proof C.jstring) C.jstring {
+	var access engine.ServerRemovalRequest
+	var activation engine.AndroidActivation
+	if json.Unmarshal([]byte(javaString(env, request)), &access) != nil {
+		return outputString(env, "Invalid server form")
+	}
+	if json.Unmarshal([]byte(javaString(env, proof)), &activation) != nil || engine.AndroidActivationExpiration(activation) == 0 {
+		return outputString(env, "Android activation required")
+	}
+	dial, err := provisioningSSHDial(generation)
+	if err != nil {
+		return outputError(env, err)
+	}
+	return outputError(env, engine.RemoveAndroidServer(context.Background(), access, activation, dial))
+}
+
+//export Java_app_ipfeat_android_Native_installServer
+func Java_app_ipfeat_android_Native_installServer(env *C.JNIEnv, _ C.jclass, generation C.jlong, request, proof C.jstring, amd64, arm64 C.jbyteArray) C.jstring {
+	var access engine.ServerInstallRequest
+	var activation engine.AndroidActivation
+	if err := json.Unmarshal([]byte(javaString(env, request)), &access); err != nil {
+		return outputString(env, "Invalid server form")
+	}
+	if err := json.Unmarshal([]byte(javaString(env, proof)), &activation); err != nil || engine.AndroidActivationExpiration(activation) == 0 {
+		return outputString(env, "Android activation required")
+	}
+	archives := map[string][]byte{}
+	for arch, input := range map[string]C.jbyteArray{"amd64": amd64, "arm64": arm64} {
+		if input == 0 {
+			return outputString(env, "Missing server archive")
+		}
+		size := int(C.ipfeat_array_length(env, input))
+		if size < 1 || size > 32<<20 {
+			return outputString(env, "Invalid server archive")
+		}
+		data := make([]byte, size)
+		C.ipfeat_read_bytes(env, input, C.jint(size), unsafe.Pointer(&data[0]))
+		archives[arch] = data
+	}
+	dial, err := provisioningSSHDial(generation)
+	if err != nil {
+		return outputError(env, err)
+	}
+	result, err := engine.AndroidInstallServer(context.Background(), access, activation,
+		func(arch string) ([]byte, error) { return archives[arch], nil }, dial)
+	if err != nil {
+		return outputString(env, err.Error())
+	}
+	payload, err := json.Marshal(result)
+	if err != nil {
+		return outputError(env, err)
+	}
+	return outputString(env, string(payload))
+}
+
 //export Java_app_ipfeat_android_Native_validate
 func Java_app_ipfeat_android_Native_validate(env *C.JNIEnv, _ C.jclass, config C.jstring) C.jstring {
 	return outputError(env, engine.ValidateAndroidConfiguration(javaString(env, config)))
+}
+
+//export Java_app_ipfeat_android_Native_encodeQRS
+func Java_app_ipfeat_android_Native_encodeQRS(env *C.JNIEnv, _ C.jclass, name, config C.jstring) C.jstring {
+	frames, err := engine.EncodeQRS(javaString(env, name), javaString(env, config))
+	if err != nil {
+		return outputError(env, err)
+	}
+	payload, err := json.Marshal(frames)
+	if err != nil {
+		return outputError(env, err)
+	}
+	return outputString(env, string(payload))
+}
+
+//export Java_app_ipfeat_android_Native_renderQR
+func Java_app_ipfeat_android_Native_renderQR(env *C.JNIEnv, _ C.jclass, text C.jstring) C.jstring {
+	frame := javaString(env, text)
+	if len(frame) > 800 {
+		return outputString(env, "")
+	}
+	matrix, err := qrcode.NewQRCodeWriter().EncodeWithoutHint(frame, gozxing.BarcodeFormat_QR_CODE, 560, 560)
+	if err != nil {
+		return outputString(env, "")
+	}
+	pixels := image.NewGray(image.Rect(0, 0, matrix.GetWidth(), matrix.GetHeight()))
+	for y := 0; y < matrix.GetHeight(); y++ {
+		for x := 0; x < matrix.GetWidth(); x++ {
+			if !matrix.Get(x, y) {
+				pixels.Pix[y*pixels.Stride+x] = 255
+			}
+		}
+	}
+	var pngFile bytes.Buffer
+	if err := png.Encode(&pngFile, pixels); err != nil {
+		return outputString(env, "")
+	}
+	return outputString(env, base64.StdEncoding.EncodeToString(pngFile.Bytes()))
 }
 
 //export Java_app_ipfeat_android_Native_resetQR

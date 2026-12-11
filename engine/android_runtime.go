@@ -3,6 +3,7 @@ package engine
 import (
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 type androidRuntime struct {
@@ -11,6 +12,11 @@ type androidRuntime struct {
 	rules      atomic.Pointer[androidRules]
 	users      int // guarded by androidRuntimeStore.mu
 	retired    bool
+	expires    int64
+}
+
+func (r *androidRuntime) advanced() bool {
+	return r.expires > time.Now().Unix()
 }
 
 type androidRuntimeStore struct {

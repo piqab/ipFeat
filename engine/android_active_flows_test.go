@@ -10,7 +10,7 @@ import (
 
 func TestAndroidBlockClosesAlreadyOpenAppFlow(t *testing.T) {
 	var flows androidActiveFlows
-	destination := netip.MustParseAddr("192.168.11.5")
+	destination := netip.MustParseAddrPort("192.168.11.5:443")
 	flows.apply(&androidRules{Apps: map[string]androidAppRule{"camera": {Route: "direct"}}})
 	parent := context.Background()
 	camera, release := flows.track(parent, "camera", destination)
@@ -40,25 +40,25 @@ func TestAndroidBlockClosesAlreadyOpenAppFlow(t *testing.T) {
 	}
 }
 
-func TestAndroidDefaultBlockLeavesSavedIPAndNewUnknownPromptAvailable(t *testing.T) {
+func TestAndroidDefaultBlockLeavesSavedIPAndEvaluatesNewUnknownFlows(t *testing.T) {
 	var flows androidActiveFlows
 	parent := context.Background()
-	address := netip.MustParseAddr("192.0.2.1")
-	saved := netip.MustParseAddr("192.0.2.2")
+	address := netip.MustParseAddrPort("192.0.2.1:443")
+	saved := netip.MustParseAddrPort("192.0.2.2:443")
 	flows.apply(&androidRules{Default: "direct"})
 	unknown, release := flows.track(parent, "", address)
 	defer release()
 	allowed, releaseAllowed := flows.track(parent, "", saved)
 	defer releaseAllowed()
 
-	flows.apply(&androidRules{Default: "reject", IPs: map[string]string{saved.String(): "direct"}})
+	flows.apply(&androidRules{Default: "reject", IPs: map[string]string{saved.Addr().String(): "direct"}})
 	if unknown.Err() == nil || allowed.Err() != nil {
 		t.Fatalf("unknown=%v, saved IP=%v", unknown.Err(), allowed.Err())
 	}
 	newUnknown, releaseNew := flows.track(parent, "", address)
 	defer releaseNew()
 	if newUnknown.Err() != nil {
-		t.Fatal("the routing decision must still be able to show an enabled unknown-connection prompt")
+		t.Fatal("new flows must still reach route selection")
 	}
 }
 

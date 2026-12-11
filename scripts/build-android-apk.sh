@@ -34,6 +34,11 @@ mkdir -p "$stage/generated/jniLibs/arm64-v8a" "$stage/generated/res/drawable-nod
         "$go_binary" build -mod=readonly -trimpath -buildmode=c-shared -ldflags='-s -w' \
         -tags with_gvisor,with_utls,with_quic -o "$stage/generated/jniLibs/arm64-v8a/libipfeat.so" ./cmd/ipfeat-android
 )
+"$root/scripts/build-ipfeat-server.sh" "$stage/server-archives"
+mkdir -p "$stage/generated/assets"
+for arch in amd64 arm64; do
+    cp "$stage/server-archives/ipfeat-server-linux-$arch.gz" "$stage/generated/assets/ipfeat-server-linux-$arch.gz.bin"
+done
 cp "$root/Resources/StatusIcon.png" "$stage/generated/res/drawable-nodpi/ipfeat_icon.png"
 
 "$gradle_binary" --no-daemon --project-dir "$root/android" \
@@ -53,5 +58,8 @@ fi
 "$build_tools/apksigner" sign --ks "$key" --ks-pass pass:android --ks-key-alias ipfeat-debug \
     --key-pass pass:android --out "$stage/signed.apk" "$stage/aligned.apk"
 "$build_tools/apksigner" verify "$stage/signed.apk"
+for arch in amd64 arm64; do
+    unzip -p "$stage/signed.apk" "assets/ipfeat-server-linux-$arch.gz.bin" | gzip -t
+done
 install -m 644 "$stage/signed.apk" "$output"
 printf '%s\n' "$output"

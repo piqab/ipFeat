@@ -33,7 +33,7 @@ internal const val DEFAULT_ROUTE = ":default:"
 @Composable
 internal fun EditRecord(
     copy: Copy, editor: RecordEditor, snapshot: JSONObject, apps: List<InstalledApp>,
-    routes: Map<String, String>, settings: Settings, onClose: () -> Unit,
+    routes: Map<String, String>, settings: Settings, activation: AndroidActivation, traffic: List<RouteTraffic>, controlActive: Boolean, onClose: () -> Unit,
 ) {
     val id = editor.id
     val rules = snapshot.getJSONObject("rules")
@@ -42,6 +42,7 @@ internal fun EditRecord(
     val domain = snapshot.getJSONObject("domains").optJSONObject(id.orEmpty())
     val gateway = snapshot.getJSONObject("outbounds").optJSONObject(id.orEmpty())
     val savedApp = registered.optJSONObject(id.orEmpty())
+    val existing = id != null && (editor.section != Section.APPS || savedApp != null)
     val defaultRoute = id == DEFAULT_ROUTE
     val scope = rememberCoroutineScope()
     val protocols = mapOf("vless" to "VLESS", "vmess" to "VMess", "trojan" to "Trojan",
@@ -61,7 +62,7 @@ internal fun EditRecord(
         Section.IPS -> rules.getJSONObject("ips").optString(id.orEmpty(), Settings.BLOCK)
         Section.DOMAINS -> domain?.optString("outbound") ?: Settings.BLOCK
         else -> Settings.BLOCK
-    }) }
+    }.let { if (settings.advanced() || it == Settings.DIRECT || it == Settings.BLOCK) it else Settings.BLOCK }) }
     var group by remember { mutableStateOf(savedApp?.optString("group").orEmpty()) }
     var local by remember { mutableStateOf(savedApp?.optBoolean("local") == true) }
     var suffix by remember { mutableStateOf(domain?.has("domain_suffix") == true) }
@@ -75,14 +76,28 @@ internal fun EditRecord(
         .filter { registered.getJSONObject(it).optString("group") == id }.toSet()) }
     var chooseMembers by remember { mutableStateOf(false) }
     var confirm by remember { mutableStateOf(false) }
+    var remoteRemoval by remember { mutableStateOf(false) }
+    var sharingRoute by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var query by remember { mutableStateOf("") }
     val fullConfig = editor.section == Section.DOMAINS || editor.section == Section.ROUTES && !defaultRoute
     val title = when {
         defaultRoute -> copy("Default route", "Маршрут по умолчанию")
-        id == null -> copy("Add", "Добавить")
+        !existing -> copy("Add", "Добавить")
         else -> copy("Edit", "Изменить")
+    }
+
+    if (sharingRoute && id != null) {
+        RouteSharePanel(copy, settings, id) { sharingRoute = false }
+        return
+    }
+
+    val managedServer = if (editor.section == Section.ROUTES && id != null && !defaultRoute) settings.managedServer(id) else null
+    if (remoteRemoval && id != null && managedServer != null) {
+        ServerRemovalPanel(copy, settings, activation, id, routes[id] ?: id, managedServer, routes,
+            onBack = { remoteRemoval = false }, onRemoved = onClose)
+        return
     }
 
     fun execute(remove: Boolean = false) {
@@ -154,8 +169,9 @@ internal fun EditRecord(
                         AppIcon(app)
                         Text(apps.firstOrNull { it.id == app }?.label ?: app, Modifier.padding(start = 6.dp))
                     }
+                    RouteTrafficDetails(copy, traffic, routes, controlActive)
                     RoutePicker(copy("Personal route", "Личный маршрут"), settings.routeOptions(true), route) { route = it }
-                    RoutePicker(copy("Group", "Группа"),
+                    if (settings.advanced()) RoutePicker(copy("Group", "Группа"),
                         mapOf("" to copy("No group", "Без группы")) + Settings.keys(groups).associateWith { it },
                         group) { group = it }
                     CheckField(copy("Local networks directly", "Локальные сети напрямую"), local) { local = it }
@@ -194,7 +210,7 @@ internal fun EditRecord(
                     Field(copy("IPv4 address", "IPv4-адрес"), name) { name = it }
                     RoutePicker(copy("Route", "Маршрут"), routes, route) { route = it }
                 }
-                Section.REQUESTS -> Unit
+                Section.REQUESTS, Section.DIAGNOSTICS -> Unit
             }
         }
         item {
@@ -210,8 +226,20 @@ internal fun EditRecord(
                 TextButton(onClick = { confirm = false }, enabled = !busy) { Text(copy("Cancel", "Отмена")) }
             } else {
                 Button(onClick = { execute() }, enabled = !busy && valid) { Text(copy("Save", "Сохранить")) }
-                if (id != null && !defaultRoute) {
-                    TextButton(onClick = { confirm = true }, enabled = !busy) { Text(copy("Delete", "Удалить")) }
+                if (existing && !defaultRoute) {
+                    TextButton(onClick = { confirm = true }, enabled = !busy) {
+                        Text(if (managedServer != null) copy("Remove locally", "Удалить локально") else copy("Delete", "Удалить"))
+                    }
+                    if (gateway != null && editor.section == Section.ROUTES) {
+                        TextButton(onClick = { sharingRoute = true }, enabled = !busy) {
+                            Text(copy("Share", "Поделиться"))
+                        }
+                    }
+                    if (managedServer != null) {
+                        TextButton(onClick = { remoteRemoval = true }, enabled = !busy) {
+                            Text(copy("Remove from VPS", "Удалить с VPS"))
+                        }
+                    }
                 }
             }
         }
@@ -240,7 +268,9 @@ internal fun RequestEditor(
             RoutePicker(copy("Route", "Маршрут"), routes, route) { route = it }
         }
         item {
-            Button(onClick = { answer(route, true) }) { Text(copy("Save route", "Сохранить маршрут")) }
+            if (request.identity.isNotEmpty()) {
+                Button(onClick = { answer(route, true) }) { Text(copy("Save route", "Сохранить маршрут")) }
+            }
         }
         item {
             OutlinedButton(onClick = { answer(route, false) }) { Text(copy("Once", "На один раз")) }
@@ -270,7 +300,7 @@ private fun CheckField(label: String, checked: Boolean, onEdit: (Boolean) -> Uni
 }
 
 @Composable
-private fun RoutePicker(label: String, options: Map<String, String>, value: String, onSelect: (String) -> Unit) {
+internal fun RoutePicker(label: String, options: Map<String, String>, value: String, onSelect: (String) -> Unit) {
     var expanded by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth().padding(top = 6.dp)) {
         Text(label, style = MaterialTheme.typography.labelMedium)

@@ -8,7 +8,7 @@ import (
 
 type androidActiveFlow struct {
 	owner       string
-	destination netip.Addr
+	destination netip.AddrPort
 	cancel      context.CancelFunc
 }
 
@@ -18,7 +18,7 @@ type androidActiveFlows struct {
 	open  map[*androidActiveFlow]struct{}
 }
 
-func (f *androidActiveFlows) track(parent context.Context, owner string, destination netip.Addr) (context.Context, func()) {
+func (f *androidActiveFlows) track(parent context.Context, owner string, destination netip.AddrPort) (context.Context, func()) {
 	ctx, cancel := context.WithCancel(parent)
 	flow := &androidActiveFlow{owner: owner, destination: destination, cancel: cancel}
 	f.mu.Lock()
@@ -46,9 +46,18 @@ func (f *androidActiveFlows) apply(rules *androidRules) {
 	f.rules = rules
 	for flow := range f.open {
 		if rules == nil || rules.blocksActiveFlow(flow.owner, flow.destination) ||
-			defaultBlocked && flow.owner == "" && rules.IPs[flow.destination.String()] == "" {
+			defaultBlocked && flow.owner == "" && rules.ipRoute(flow.destination) == "" {
 			flow.cancel()
 			delete(f.open, flow)
 		}
 	}
+}
+
+func (f *androidActiveFlows) blockReason(owner string, destination netip.AddrPort) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.rules == nil {
+		return ""
+	}
+	return f.rules.explicitBlockReason(f.rules.Apps[owner], f.rules.ipRoute(destination))
 }

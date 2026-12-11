@@ -9,14 +9,14 @@ type androidAppRule struct {
 }
 
 type androidRules struct {
-	available    map[string]bool
-	Default      string                    `json:"default"`
-	Apps         map[string]androidAppRule `json:"apps"`
-	Groups       map[string]string         `json:"groups"`
-	Unattributed bool                      `json:"unattributed"`
-	Unknown      bool                      `json:"unknown"`
-	Every        bool                      `json:"every"`
-	IPs          map[string]string         `json:"ips"`
+	available  map[string]bool
+	serviceDNS netip.AddrPort
+	Default    string                    `json:"default"`
+	Apps       map[string]androidAppRule `json:"apps"`
+	Groups     map[string]string         `json:"groups"`
+	Unknown    bool                      `json:"unknown"`
+	Every      bool                      `json:"every"`
+	IPs        map[string]string         `json:"ips"`
 }
 
 func isAndroidLocal(address netip.Addr) bool {
@@ -39,56 +39,84 @@ func (r *androidRules) usable(route string) string {
 	return route
 }
 
-func (r *androidRules) explicitBlock(app androidAppRule, ip string) bool {
-	return app.Route == "reject" || app.Route == "" && r.Groups[app.Group] == "reject" || ip == "reject"
+type androidRouteDecision struct {
+	route  string
+	reason string
 }
 
-func (r *androidRules) blocksActiveFlow(owner string, destination netip.Addr) bool {
-	return r.explicitBlock(r.Apps[owner], r.IPs[destination.String()])
+func (r *androidRules) explicitBlockReason(app androidAppRule, ip string) string {
+	switch {
+	case app.Route == "reject":
+		return "app"
+	case app.Route == "" && r.Groups[app.Group] == "reject":
+		return "group"
+	case ip == "reject":
+		return "ip"
+	default:
+		return ""
+	}
 }
 
-func (r *androidRules) choose(identity string, destination netip.AddrPort, domainRoute func() string, ask func(bool) string) string {
+func (r *androidRules) ipRoute(destination netip.AddrPort) string {
+	if destination == r.serviceDNS {
+		return ""
+	}
+	return r.IPs[destination.Addr().String()]
+}
+
+func (r *androidRules) blocksActiveFlow(owner string, destination netip.AddrPort) bool {
+	return r.explicitBlockReason(r.Apps[owner], r.ipRoute(destination)) != ""
+}
+
+func (r *androidRules) checkedDecision(decision androidRouteDecision) androidRouteDecision {
+	switch {
+	case decision.route == "":
+		return androidRouteDecision{"reject", "no_rule"}
+	case r.usable(decision.route) == "reject" && decision.route != "reject":
+		return androidRouteDecision{"reject", "unavailable"}
+	default:
+		return decision
+	}
+}
+
+func (r *androidRules) choose(identity string, destination netip.AddrPort, domainRoute func() string, ask func(bool) string) androidRouteDecision {
 	app, listed := r.Apps[identity]
 	group := r.Groups[app.Group]
 	address := destination.Addr()
-	ip := r.IPs[address.String()]
-	if r.explicitBlock(app, ip) {
-		return "reject"
+	ip := r.ipRoute(destination)
+	if reason := r.explicitBlockReason(app, ip); reason != "" {
+		return androidRouteDecision{"reject", reason}
 	}
 
 	local := isAndroidLocal(address)
-	route := app.Route
-	if route == "" && ip != "" {
-		route = ip
+	decision := androidRouteDecision{app.Route, "app"}
+	if decision.route == "" && ip != "" {
+		decision = androidRouteDecision{ip, "ip"}
 	}
 	if local && destination.Port() != 53 && app.Local && (app.Route == "" || r.usable(app.Route) != "reject") {
-		route = "direct"
+		decision = androidRouteDecision{"direct", "local"}
 	}
-	if route == "" && identity != "" && (!local || destination.Port() == 53) {
-		route = domainRoute()
+	if decision.route == "" && identity != "" && (!local || destination.Port() == 53) {
+		decision = androidRouteDecision{domainRoute(), "domain"}
 	}
-	if route == "" {
-		route = group
+	if decision.route == "" {
+		decision = androidRouteDecision{group, "group"}
 	}
-	if route == "" && identity == "" {
-		route = r.Default
+	if decision.route == "" && identity == "" {
+		decision = androidRouteDecision{r.Default, "default"}
 	}
 
 	dns := destination.Port() == 53
 	every := !dns && identity != "" && r.Every
-	request := every || !dns && identity == "" && r.Unattributed && ip == "" ||
-		identity != "" && r.Unknown && !listed && route == ""
-	if request {
+	if every || identity != "" && r.Unknown && !listed && decision.route == "" {
 		switch choice := ask(every); choice {
 		case "":
-			if identity != "" {
-				return "reject"
-			}
+			return androidRouteDecision{"reject", "no_answer"}
 		case "configured":
 			// Explicitly apply the configured route below.
 		default:
-			return r.usable(choice)
+			return r.checkedDecision(androidRouteDecision{choice, "request"})
 		}
 	}
-	return r.usable(route)
+	return r.checkedDecision(decision)
 }

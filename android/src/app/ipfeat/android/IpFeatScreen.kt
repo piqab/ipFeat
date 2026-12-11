@@ -2,15 +2,21 @@ package app.ipfeat.android
 
 import android.content.Context
 import android.content.pm.PackageManager
+import android.os.SystemClock
+import androidx.compose.foundation.clickable
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -24,7 +30,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Email
 import androidx.compose.material.icons.filled.Home
-import androidx.compose.material.icons.filled.List
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.Button
@@ -34,7 +41,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -56,11 +62,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.graphics.drawable.toBitmap
 import org.json.JSONObject
+import kotlinx.coroutines.delay
 import kotlin.coroutines.resume
 import kotlin.coroutines.suspendCoroutine
 
@@ -72,9 +80,10 @@ internal enum class Section(val english: String, val russian: String) {
     APPS("Apps", "Приложения"),
     GROUPS("Groups", "Группы"),
     ROUTES("Routes", "Маршруты"),
-    DOMAINS("Domains", "Домены"),
-    REQUESTS("Requests", "Запросы"),
+    DOMAINS("Blocking", "Блокировка"),
     IPS("IP addresses", "IP-адреса"),
+    REQUESTS("Requests", "Запросы"),
+    DIAGNOSTICS("Diagnostics", "Диагностика"),
 }
 
 internal data class RecordEditor(val section: Section, val id: String? = null)
@@ -90,10 +99,11 @@ private val primaryDark = darkColorScheme(
 )
 private val nav = listOf(
     Section.APPS to Icons.Default.Home,
-    Section.GROUPS to Icons.Default.List,
+    Section.GROUPS to Icons.AutoMirrored.Filled.List,
     Section.ROUTES to Icons.Default.Share,
     Section.DOMAINS to Icons.Default.Search,
     Section.REQUESTS to Icons.Default.Email,
+    Section.DIAGNOSTICS to Icons.Default.Info,
 )
 
 @Suppress("DEPRECATION")
@@ -131,34 +141,61 @@ internal suspend fun submitConfiguration(edit: ((String) -> Unit) -> Unit): Thro
 }
 
 @Composable
-internal fun IpFeatScreen(revision: Int, settings: Settings, onLanguage: () -> Unit, onToggle: () -> Unit) {
+internal fun IpFeatScreen(
+    revision: Int, settings: Settings, connectionLog: ConnectionLogStore, activation: AndroidActivation, onLanguage: () -> Unit, onToggle: () -> Unit,
+    onToggleLightTheme: () -> Unit,
+    onSpeedInShade: (Boolean) -> Unit, onConnectionLog: (Boolean) -> Unit,
+) {
     val context = LocalContext.current
     val snapshot = remember(revision) { settings.snapshot() }
     val english = remember(revision) { settings.english() }
+    val lightTheme = remember(revision) { settings.forceLightTheme() }
     val copy = Copy(english)
-    val routes = remember(revision) { settings.routeOptions(false) }
+    val expires = remember(revision) { activation.expires() }
+    val advanced = expires != 0L
+    val routes = remember(revision, advanced) { settings.routeOptions(false) }
+    LaunchedEffect(expires) {
+        if (expires > 0) {
+            delay((expires * 1000 - System.currentTimeMillis()).coerceAtLeast(0))
+            MainActivity.refreshVisible()
+        }
+    }
     val apps = remember(context, revision) { installedApps(context) }
     val labels = remember(apps) { apps.associate { it.id to it.label } }
     val rules = snapshot.getJSONObject("rules")
     val requests = remember(revision) { IpFeatVpn.requests() }
     var section by rememberSaveable { mutableStateOf(Section.APPS.name) }
+    var appQuery by rememberSaveable { mutableStateOf("") }
     var editor by remember { mutableStateOf<RecordEditor?>(null) }
     var scanning by rememberSaveable { mutableStateOf(false) }
+    var activationOpen by remember { mutableStateOf(false) }
+    var installerOpen by remember { mutableStateOf(false) }
+    var activationTaps by remember { mutableStateOf(0) }
+    var lastActivationTap by remember { mutableStateOf(0L) }
     var requestId by remember { mutableStateOf<Long?>(null) }
     var dismissedId by remember { mutableStateOf<Long?>(null) }
-    val selected = Section.valueOf(section)
+    val baseSections = setOf(Section.APPS, Section.ROUTES, Section.REQUESTS, Section.DIAGNOSTICS)
+    val selected = when (val savedSection = Section.valueOf(section)) {
+        Section.IPS -> if (advanced) Section.DOMAINS else Section.APPS
+        else -> if (advanced || savedSection in baseSections) savedSection else Section.APPS
+    }
+    val journalOpen = selected == Section.DIAGNOSTICS
+    val controlActive = IpFeatVpn.active()
+    val traffic by rememberRouteTraffic(selected == Section.APPS && controlActive && requestId == null)
     fun name(id: String) = labels[id] ?: id.ifEmpty { copy("Unknown IPv4 connection", "Неопознанное IPv4-соединение") }
     fun route(tag: String) = routes[tag] ?: copy("No network", "Без сети")
     fun closePanel() {
         editor = null
         scanning = false
+        activationOpen = false
+        installerOpen = false
         if (requestId != null) dismissedId = requestId
         requestId = null
     }
 
-    LaunchedEffect(requests, editor, scanning, requestId) {
+    LaunchedEffect(requests, editor, scanning, journalOpen, activationOpen, installerOpen, requestId) {
         if (requestId != null && requests.none { it.id == requestId }) requestId = null
-        if (editor == null && !scanning && requestId == null) {
+        if (editor == null && !scanning && !journalOpen && !activationOpen && !installerOpen && requestId == null) {
             requests.firstOrNull { it.id != dismissedId && !it.answer.isDone }?.let { requestId = it.id }
         }
     }
@@ -168,14 +205,17 @@ internal fun IpFeatScreen(revision: Int, settings: Settings, onLanguage: () -> U
         closePanel()
     }
 
-    BackHandler(enabled = editor != null || scanning || requestId != null) { leavePanel() }
+    BackHandler(enabled = editor != null || scanning || activationOpen || installerOpen || requestId != null) { leavePanel() }
 
-    MaterialTheme(colorScheme = if (isSystemInDarkTheme()) primaryDark else primaryLight) {
+    MaterialTheme(colorScheme = if (isSystemInDarkTheme() && !lightTheme) primaryDark else primaryLight) {
         Surface(Modifier.fillMaxSize()) {
             Column(Modifier.fillMaxSize().padding(WindowInsets.safeDrawing.asPaddingValues())) {
                 Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically) {
                     Text("ipFeat", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.weight(1f))
+                    TextButton(onClick = onToggleLightTheme) {
+                        Text(if (lightTheme) copy("System theme", "Системная тема") else copy("Light theme", "Светлая тема"))
+                    }
                     TextButton(onClick = onLanguage) { Text(if (english) "RU" else "EN") }
                 }
                 Surface(
@@ -192,63 +232,103 @@ internal fun IpFeatScreen(revision: Int, settings: Settings, onLanguage: () -> U
                                 IpFeatVpn.running() -> copy("Starting…", "Запуск…")
                                 else -> copy("Off", "Выключен")
                             }
-                            Text(status, style = MaterialTheme.typography.bodySmall)
+                            Text(status, Modifier.clickable(enabled = IpFeatVpn.active() || !IpFeatVpn.running()) {
+                                val now = SystemClock.elapsedRealtime()
+                                activationTaps = if (now - lastActivationTap > 850) 1 else activationTaps + 1
+                                lastActivationTap = now
+                                if (activationTaps == 10) {
+                                    activationTaps = 0
+                                    leavePanel()
+                                    activationOpen = true
+                                }
+                            }, style = MaterialTheme.typography.bodySmall)
                         }
                         Switch(checked = IpFeatVpn.running(), onCheckedChange = { onToggle() })
                     }
                 }
                 Row(Modifier.fillMaxSize()) {
-                    NavigationRail(
-                        Modifier.width(88.dp),
-                        containerColor = MaterialTheme.colorScheme.surfaceContainer,
-                        windowInsets = WindowInsets(0, 0, 0, 0),
-                    ) {
-                        nav.forEach { (tab, icon) ->
-                            NavigationRailItem(
-                                selected = selected == tab,
-                                onClick = { leavePanel(); section = tab.name },
-                                icon = { Icon(icon, contentDescription = null) },
-                                label = {
-                                    Text(copy(tab.english, tab.russian), maxLines = 2, textAlign = TextAlign.Center,
-                                        style = MaterialTheme.typography.labelSmall)
-                                },
-                            )
+                    Surface(Modifier.width(88.dp).fillMaxHeight(), color = MaterialTheme.colorScheme.surfaceContainer) {
+                        Column(
+                            Modifier.verticalScroll(rememberScrollState()).padding(vertical = 4.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            nav.filter { advanced || it.first in baseSections }.forEach { (tab, icon) ->
+                                NavigationRailItem(
+                                    selected = selected == tab,
+                                    onClick = { leavePanel(); section = tab.name },
+                                    icon = { Icon(icon, contentDescription = null) },
+                                    label = {
+                                        Text(copy(tab.english, tab.russian), maxLines = 2, textAlign = TextAlign.Center,
+                                            style = MaterialTheme.typography.labelSmall)
+                                    },
+                                )
+                            }
                         }
                     }
                     val activeRequest = requests.firstOrNull { it.id == requestId }
                     val editing = editor
                     Column(Modifier.weight(1f).fillMaxSize().padding(horizontal = 10.dp)) {
                         when {
-                            scanning -> QrPanel(copy, settings, ::closePanel)
+                            activationOpen -> ActivationPanel(copy, activation, settings, ::closePanel)
+                            installerOpen && advanced -> ServerInstallPanel(copy, settings, activation, ::closePanel)
+                            scanning && advanced -> QrPanel(copy, settings, ::closePanel)
                             activeRequest != null -> key(activeRequest.id) {
                                 RequestEditor(copy, activeRequest, name(activeRequest.identity), routes, ::closePanel)
                             }
-                            editing != null -> key(editing) {
-                                EditRecord(copy, editing, snapshot, apps, routes, settings, ::closePanel)
+                            journalOpen -> ConnectionLogPanel(
+                                copy, connectionLog, remember(revision) { settings.connectionLogEnabled() },
+                                routes, labels, onConnectionLog,
+                                remember(revision) { settings.showSpeedInShade() }, onSpeedInShade,
+                            )
+                            editing != null && (advanced || editing.section == Section.APPS || editing.id == DEFAULT_ROUTE) -> key(editing) {
+                                EditRecord(copy, editing, snapshot, apps, routes, settings, activation, editing.id?.let { traffic[it] }.orEmpty(), controlActive, ::closePanel)
                             }
                             else -> {
-                                val add: (() -> Unit)? = if (selected == Section.REQUESTS) null else {
-                                    { editor = RecordEditor(selected) }
+                                val add: (() -> Unit)? = if (selected in setOf(Section.REQUESTS, Section.DOMAINS)) null else {
+                                    (if (advanced || selected == Section.APPS) {
+                                        { editor = RecordEditor(selected) }
+                                    } else null)
                                 }
                                 PanelHeader(copy(selected.english, selected.russian), add = add, copy = copy)
+                                if (selected == Section.APPS) SearchApps(copy, appQuery) { appQuery = it }
                                 LazyColumn(Modifier.weight(1f)) {
                                     when (selected) {
                                         Section.APPS -> {
+                                            val query = appQuery.trim()
                                             val registered = rules.getJSONObject("apps")
-                                            val listed = Settings.keys(registered).sortedBy(::name)
+                                            val listed = (Settings.keys(registered) + traffic.keys.filter { it.isNotEmpty() })
+                                                .distinct()
+                                                .filter { id -> name(id).contains(query, ignoreCase = true) || id.contains(query, ignoreCase = true) }
+                                                .sortedBy(::name)
                                             items(listed, key = { it }) { id ->
-                                                val record = registered.getJSONObject(id)
-                                                val tag = record.optString("route")
-                                                val group = record.optString("group")
+                                                val record = registered.optJSONObject(id)
+                                                val tag = record?.optString("route").orEmpty()
+                                                val group = record?.optString("group").orEmpty()
                                                 val caption = when {
+                                                    record == null -> copy("No saved app rule", "Нет сохранённого правила")
                                                     tag.isNotEmpty() -> route(tag)
                                                     group.isNotEmpty() -> "$group · ${route(rules.getJSONObject("groups").optString(group))}"
                                                     record.optBoolean("local") -> copy("Local networks", "Локальные сети")
                                                     else -> copy("Domain rule or no network", "Доменное правило или без сети")
                                                 }
-                                                RecordRow(name(id), caption, id) { editor = RecordEditor(selected, id) }
+                                                val chosen = copy("Configured · $caption", "Выбран · $caption")
+                                                RecordRow(name(id), chosen, id, extra = {
+                                                    RouteTrafficDetails(copy, traffic[id].orEmpty(), routes, controlActive)
+                                                }) { editor = RecordEditor(selected, id) }
                                             }
-                                            if (listed.isEmpty()) item { EmptyList(copy) }
+                                            val unidentified = traffic[""].orEmpty()
+                                            val showUnidentified = unidentified.isNotEmpty() && name("").contains(query, ignoreCase = true)
+                                            if (showUnidentified) item(key = ":unidentified:") {
+                                                RecordRow(
+                                                    name(""), copy("Owner unknown", "Приложение не определено"),
+                                                    extra = { RouteTrafficDetails(copy, unidentified, routes, controlActive) },
+                                                )
+                                            }
+                                            if (listed.isEmpty() && !showUnidentified) item {
+                                                if (query.isEmpty()) EmptyList(copy)
+                                                else Text(copy("No matching apps", "Приложения не найдены"),
+                                                    Modifier.padding(vertical = 12.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                            }
                                         }
                                         Section.GROUPS -> {
                                             val groups = rules.getJSONObject("groups")
@@ -266,6 +346,7 @@ internal fun IpFeatScreen(revision: Int, settings: Settings, onLanguage: () -> U
                                                     editor = RecordEditor(selected, DEFAULT_ROUTE)
                                                 }
                                             }
+                                            if (advanced) {
                                             val outbounds = snapshot.getJSONObject("outbounds")
                                             val listed = Settings.keys(outbounds).filter { it != Settings.DIRECT }
                                             items(listed, key = { it }) { id ->
@@ -278,26 +359,35 @@ internal fun IpFeatScreen(revision: Int, settings: Settings, onLanguage: () -> U
                                                 Button(onClick = { scanning = true }, Modifier.padding(top = 12.dp)) {
                                                     Text(copy("Scan QR", "Сканировать QR"))
                                                 }
+                                                ImportRouteJSON(copy, settings)
+                                                Button(onClick = { installerOpen = true }, Modifier.padding(top = 4.dp)) {
+                                                    Text(copy("Install on Debian / Ubuntu", "Установить на Debian / Ubuntu"))
+                                                }
+                                            }
                                             }
                                         }
-                                        Section.DOMAINS -> {
+                                        Section.DOMAINS, Section.IPS -> {
+                                            item {
+                                                PanelHeader(copy("Domains", "Домены"), copy, add = { editor = RecordEditor(Section.DOMAINS) })
+                                            }
                                             val domains = snapshot.getJSONObject("domains")
                                             val listed = Settings.keys(domains).sorted()
                                             items(listed, key = { "domain:$it" }) { id ->
                                                 val rule = domains.getJSONObject(id)
                                                 val pattern = rule.optJSONArray("domain")?.optString(0)
                                                     ?: "*.${rule.optJSONArray("domain_suffix")?.optString(0)?.trimStart('.').orEmpty()}"
-                                                RecordRow(pattern, route(rule.optString("outbound"))) { editor = RecordEditor(selected, id) }
+                                                RecordRow(pattern, route(rule.optString("outbound"))) { editor = RecordEditor(Section.DOMAINS, id) }
                                             }
                                             if (listed.isEmpty()) item { EmptyList(copy) }
                                             item {
-                                                PanelHeader(copy("IP addresses", "IP-адреса"),
-                                                    add = { editor = RecordEditor(Section.IPS) }, copy = copy)
+                                                PanelHeader(copy("IP addresses", "IP-адреса"), copy, add = { editor = RecordEditor(Section.IPS) })
                                             }
                                             val ips = rules.getJSONObject("ips")
-                                            items(Settings.keys(ips).sorted(), key = { "ip:$it" }) { id ->
+                                            val addresses = Settings.keys(ips).sorted()
+                                            items(addresses, key = { "ip:$it" }) { id ->
                                                 RecordRow(id, route(ips.optString(id))) { editor = RecordEditor(Section.IPS, id) }
                                             }
+                                            if (addresses.isEmpty()) item { EmptyList(copy) }
                                         }
                                         Section.REQUESTS -> {
                                             items(requests, key = { it.id }) { request ->
@@ -310,7 +400,7 @@ internal fun IpFeatScreen(revision: Int, settings: Settings, onLanguage: () -> U
                                                 RequestPreferences(copy, rules, settings)
                                             }
                                         }
-                                        Section.IPS -> Unit
+                                        Section.DIAGNOSTICS -> Unit
                                     }
                                 }
                             }
@@ -319,6 +409,18 @@ internal fun IpFeatScreen(revision: Int, settings: Settings, onLanguage: () -> U
                 }
             }
         }
+    }
+}
+
+@Composable
+internal fun ControlOption(label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().toggleable(checked, role = Role.Checkbox, onValueChange = onChange)
+            .padding(horizontal = 14.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Checkbox(checked, onCheckedChange = null)
+        Text(label, Modifier.padding(start = 8.dp), style = MaterialTheme.typography.bodySmall)
     }
 }
 
@@ -336,13 +438,17 @@ internal fun PanelHeader(title: String, copy: Copy, back: (() -> Unit)? = null, 
 }
 
 @Composable
-internal fun RecordRow(label: String, detail: String, app: String? = null, members: List<String> = emptyList(), onClick: () -> Unit) {
-    Surface(onClick = onClick, color = MaterialTheme.colorScheme.surface) {
+internal fun RecordRow(
+    label: String, detail: String, app: String? = null, members: List<String> = emptyList(),
+    extra: (@Composable () -> Unit)? = null, onClick: (() -> Unit)? = null,
+) {
+    val row: @Composable () -> Unit = {
         ListItem(
             headlineContent = { Text(label, maxLines = 2, overflow = TextOverflow.Ellipsis) },
             supportingContent = {
                 Column {
                     Text(detail, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    extra?.invoke()
                     if (members.isNotEmpty()) Row(Modifier.padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                         members.take(4).forEach { AppIcon(it) }
                         if (members.size > 4) Text("+${members.size - 4}", Modifier.align(Alignment.CenterVertically))
@@ -352,6 +458,11 @@ internal fun RecordRow(label: String, detail: String, app: String? = null, membe
             leadingContent = if (app == null) null else ({ AppIcon(app) }),
             colors = ListItemDefaults.colors(containerColor = Color.Transparent),
         )
+    }
+    if (onClick == null) {
+        row()
+    } else {
+        Surface(onClick = onClick, color = MaterialTheme.colorScheme.surface, content = row)
     }
     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 }
@@ -366,7 +477,6 @@ private fun RequestPreferences(copy: Copy, rules: JSONObject, settings: Settings
     val entries = listOf(
         "unknown" to copy("Ask for new apps", "Спрашивать для новых приложений"),
         "every" to copy("Ask for every connection", "Спрашивать для каждого соединения"),
-        "unattributed" to copy("Ask for unknown IPv4 connections", "Спрашивать для неопознанных IPv4-соединений"),
     )
     Spacer(Modifier.height(12.dp))
     entries.forEach { (key, label) ->

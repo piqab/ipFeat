@@ -520,6 +520,7 @@ struct ClientConnection: Codable, Identifiable, Equatable, Sendable {
     var singBoxVersion: String
     var createdAt = Date()
     var outboundJSON: String? = nil
+    var nativeServerInstance: String? = nil
     var serverArchitecture: String? = nil
     var serverSSHPort: Int? = nil
     var installationVerified: Bool? = nil

@@ -16,6 +16,12 @@ cp "$ROOT_DIR/.build/release/ipFeatUpdater" "$CONTENTS_DIR/MacOS/ipFeatUpdater"
 if [[ -n "${IPFEAT_NATIVE_ENGINE:-}" ]]; then
     /usr/bin/install -m 755 "$IPFEAT_NATIVE_ENGINE" "$CONTENTS_DIR/MacOS/ipfeat-engine"
 fi
+(
+    cd "$ROOT_DIR/engine"
+    env GOOS=darwin CGO_ENABLED=0 "${IPFEAT_GO:-go}" build -mod=readonly -trimpath \
+        -ldflags='-s -w' -o "$CONTENTS_DIR/MacOS/ipfeat-deploy" ./cmd/ipfeat-deploy
+)
+"$ROOT_DIR/scripts/build-ipfeat-server.sh" "$CONTENTS_DIR/Resources/ipfeat-server"
 cp "$ROOT_DIR/Resources/Info.plist" "$CONTENTS_DIR/Info.plist"
 cp "$ROOT_DIR/Resources/AppIcon.icns" "$CONTENTS_DIR/Resources/AppIcon.icns"
 cp "$ROOT_DIR/Resources/StatusIcon.png" "$CONTENTS_DIR/Resources/StatusIcon.png"

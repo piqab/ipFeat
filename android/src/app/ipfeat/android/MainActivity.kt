@@ -3,10 +3,12 @@ package app.ipfeat.android
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Color
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
@@ -19,7 +21,10 @@ import javax.inject.Inject
 @AndroidEntryPoint
 class MainActivity : ComponentActivity() {
     @Inject lateinit var settings: Settings
+    @Inject lateinit var connectionLog: ConnectionLogStore
+    @Inject lateinit var activation: AndroidActivation
 
+    private var restoredControl = false
     private var revision by mutableStateOf(0)
     private val notifications = registerForActivityResult(ActivityResultContracts.RequestPermission()) { prepareControl() }
     private val consent = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -28,24 +33,56 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
-        enableEdgeToEdge()
+        updateSystemBars(settings.forceLightTheme())
         setContent {
             IpFeatScreen(
                 revision = revision,
                 settings = settings,
+                connectionLog = connectionLog,
+                activation = activation,
                 onLanguage = {
                     settings.setEnglish(!settings.english())
                     revision++
                     IpFeatVpn.refreshLanguage()
                 },
+                onToggleLightTheme = {
+                    val light = !settings.forceLightTheme()
+                    settings.setForceLightTheme(light)
+                    updateSystemBars(light)
+                    revision++
+                },
                 onToggle = ::toggleControl,
+                onConnectionLog = { enabled ->
+                    settings.setConnectionLogEnabled(enabled)
+                    IpFeatVpn.refreshConnectionLog()
+                    revision++
+                },
+                onSpeedInShade = { enabled ->
+                    settings.setShowSpeedInShade(enabled)
+                    IpFeatVpn.refreshSpeedInShade()
+                    revision++
+                },
             )
+        }
+    }
+
+    private fun updateSystemBars(light: Boolean) {
+        if (light) {
+            val style = SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
+            enableEdgeToEdge(statusBarStyle = style, navigationBarStyle = style)
+        } else {
+            enableEdgeToEdge()
         }
     }
 
     override fun onResume() {
         super.onResume()
         visible = this
+        if (!restoredControl) {
+            restoredControl = true
+            IpFeatVpn.restoreControl(this, settings)
+        }
+        IpFeatVpn.refreshSpeedInShade()
         revision++
     }
 

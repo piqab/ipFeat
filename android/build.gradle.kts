@@ -16,8 +16,8 @@ android {
         applicationId = "app.ipfeat.android"
         minSdk = 29
         targetSdk = 35
-        versionCode = 4
-        versionName = "0.3.1"
+        versionCode = 19
+        versionName = "0.3.16"
         ndk.abiFilters.add("arm64-v8a")
     }
 
@@ -27,6 +27,7 @@ android {
         providers.gradleProperty("ipfeatGenerated").orNull?.let { generated ->
             res.srcDir("$generated/res")
             jniLibs.srcDir("$generated/jniLibs")
+            assets.srcDir("$generated/assets")
         }
     }
 
